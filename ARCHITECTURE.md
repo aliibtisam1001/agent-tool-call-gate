@@ -198,6 +198,9 @@ passed as an integer still scores. Each pattern is only run when a literal
 substring it must contain is present in the text (a required-literal
 prefilter, computed at policy load); this keeps long strings without that
 literal from paying for a regex scan, and it never changes a match result.
+Patterns containing hexadecimal, Unicode, named-character, or numeric
+escapes outside character classes bypass this prefilter and use the full
+regex search, so escape spellings cannot be mistaken for required text.
 
 Bands: 0-29 low, 30-59 medium, 60-100 high. The band is informational. The verdict
 comes from the rules, not from the band, with one exception: a call with no rule

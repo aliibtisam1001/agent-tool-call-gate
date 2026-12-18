@@ -4,6 +4,22 @@ All notable changes to agent-tool-call-gate. Every number below is measured
 in this repository, not estimated. See `docs/BENCHMARK_RESULTS.md` and
 `docs/FUZZ_RESULTS.md` for the full records.
 
+## 0.3.1 - 2026-12-18
+
+### Fixed
+
+- Preserve credential detection, risk scoring, and redaction for custom
+  regex patterns using multi-character escapes. Required-literal inference
+  now falls back to the full regex search for these patterns.
+  Reported privately by aliibtisam1001, with the fix and regression
+  tests contributed by the reporter.
+
+### Documentation
+
+- Documented `flow.write_tools`, `Gate.write_tools`, and
+  `Gate.is_write_tool` for policy authors, and served the README CI
+  badge from shields.io.
+
 ## 0.3.0 - 2026-12-16
 
 ### Added
