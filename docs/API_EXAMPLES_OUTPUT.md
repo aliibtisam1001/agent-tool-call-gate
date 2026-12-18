@@ -112,6 +112,14 @@ options:
 ## Example 13
 
 ```text
+total: 2
+read_file counts: 2 0 0
+text header: agentgate decisions: total 2
+```
+
+## Example 14
+
+```text
 usage: run_fuzz.py [-h] [--seed SEED] [--attacks ATTACKS] [--benign BENIGN]
                    [--max-seconds MAX_SECONDS] [--output OUTPUT] [--quiet]
 
@@ -127,7 +135,7 @@ options:
   --quiet
 ```
 
-## Example 14
+## Example 15
 
 ```text
 BENIGN: PASS (summary, outbox, unchanged database)
@@ -138,7 +146,7 @@ AUDIT VERIFY: OK
 exit code: 0
 ```
 
-## Example 15
+## Example 16
 
 ```text
 health: {"status":"ok"}

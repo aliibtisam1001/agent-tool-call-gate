@@ -517,6 +517,51 @@ decisions for local outbox emails in the demo workspace. See
 (`mcp_server/check_client.py` for stdio,
 `mcp_server/check_http_client.py` for HTTP).
 
+## Observability
+
+The core package exports five observability symbols (see
+[`docs/OBSERVABILITY.md`](OBSERVABILITY.md) for full details and
+configuration guidance):
+
+- `Metrics`: in-process collector tracking per-tool `allow`/`deny`/`ask`
+  counters and bounded latency samples (up to 1024 samples per tool and
+  overall) for `p50`/`p95`/`p99` percentiles. Like `Gate`, it is not
+  thread-safe (use one gate per thread).
+- `Gate.metrics_snapshot()` and `Gate.metrics_text()`: return the
+  gate's current metrics as a dictionary (`total`, per-tool `by_tool`
+  counts and latency percentiles, and overall `latency_ms`) or as a
+  plain-text summary. On a fresh gate or when `metrics=False`, both
+  report zeros.
+- `get_decision_logger()` and `configure_decision_logging(level=logging.INFO, stream=None)`:
+  `get_decision_logger()` returns the dedicated `agentgate.decisions`
+  logger (no handlers by default, `propagate = False`).
+  `configure_decision_logging()` sets its level and idempotently
+  attaches a JSON-lines `StreamHandler` (stdout by default) emitting
+  only safe fields (verdict, sanitised tool name, reason codes, risk
+  score, latency, and a SHA-256 hash of the call id; never arguments or
+  caller text).
+- `TRACING_AVAILABLE`: boolean flag that is `True` when the optional
+  `opentelemetry` API package is importable and `False` otherwise, in
+  which case span hooks are no-ops.
+
+```python
+import tempfile
+from pathlib import Path
+
+from agentgate import Gate
+
+work = Path(tempfile.mkdtemp(prefix="agentgate-api-"))
+gate = Gate(policy_path="policies/default.yaml", db_path=work / "audit.sqlite3")
+gate.evaluate(tool="read_file", arguments={"path": "/tmp/notes.txt"})
+gate.evaluate(tool="read_file", arguments={"path": "/etc/passwd"})
+
+snap = gate.metrics_snapshot()
+rf = snap["by_tool"]["read_file"]
+print("total:", snap["total"])
+print("read_file counts:", rf["allow"], rf["deny"], rf["ask"])
+print("text header:", gate.metrics_text().splitlines()[0])
+```
+
 ## CLI entry points
 
 There are no installed console scripts; the entry points are the
