@@ -123,6 +123,11 @@ def _required_literal(source: str) -> str | None:
             continue
         if ch == "\\" and i + 1 < n:
             nxt = source[i + 1]
+            if nxt in "xuUN0123456789":
+                # Character escapes and numeric references can consume more
+                # than two source characters. Do not mistake their remaining
+                # spelling for required text; let the regex engine check it.
+                return None
             if nxt.isalnum():
                 if len(current) > len(best):
                     best = "".join(current)
