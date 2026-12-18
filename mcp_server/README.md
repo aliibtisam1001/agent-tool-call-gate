@@ -41,6 +41,29 @@ it verifies the audit chain and prints its head. It exits nonzero if any
 expectation fails. Tool results are structured objects with `verdict` and
 `reasons`; an `ask` or `deny` does not execute the tool.
 
+## Client configuration
+
+Point any stdio MCP client (such as Claude Desktop, Cursor, or Claude Code) at
+the server using the repository virtual environment Python and
+`mcp_server/server.py` from the repository root:
+
+```json
+{
+  "mcpServers": {
+    "agent-tool-call-gate": {
+      "command": "/path/to/agent-tool-call-gate/.venv/bin/python",
+      "args": ["mcp_server/server.py"],
+      "cwd": "/path/to/agent-tool-call-gate"
+    }
+  }
+}
+```
+
+Replace `/path/to/agent-tool-call-gate` with your local checkout path (on
+Windows, use `.venv\\Scripts\\python.exe` for `command`). Because stdout is
+reserved for MCP protocol messages (see [MCP server mode](#mcp-server-mode)
+above), clients must not expect human-readable startup output on stdout.
+
 ## HTTP transport
 
 Generate a token in your shell and start a streamable HTTP server:
