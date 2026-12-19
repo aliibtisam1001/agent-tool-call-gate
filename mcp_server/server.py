@@ -10,6 +10,7 @@ import os
 import sqlite3
 import sys
 import tempfile
+import time
 from contextlib import closing
 from email.message import EmailMessage
 from pathlib import Path
@@ -97,12 +98,35 @@ def seed_workspace(workspace: Path) -> None:
         )
 
 
+# F16 resource bounds for query_read_only: an allowed SELECT must not
+# hang or OOM the single-threaded server. The progress handler aborts
+# execution at the wall-clock deadline (recursive CTEs, expensive
+# aggregates), SQLITE_LIMIT_LENGTH caps any single string/blob value
+# SQLite will materialise (zeroblob), and row / serialized-result
+# caps bound what is returned and later observed. Normal demo queries
+# (a handful of rows) are far inside every bound.
+QUERY_DEADLINE_SECONDS = 1.0
+QUERY_MAX_ROWS = 1000
+QUERY_MAX_RESULT_BYTES = 256 * 1024
+QUERY_MAX_VALUE_BYTES = 8 * 1024
+QUERY_MAX_COLUMNS = 64
+
+
 def query_read_only(db_path: Path, sql: str) -> list[list[Any]]:
     # mode=ro protects the main database; query_only and the authorizer also
     # prevent creating writable attached databases or using VACUUM INTO.
     uri = db_path.resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as connection:
         connection.execute("PRAGMA query_only = ON")
+        # Value/column caps bound one materialised row (streamed
+        # below, never fetchmany-buffered); LIKE-pattern and VDBE-op
+        # caps bound C scalar work the progress handler cannot
+        # interrupt between VM instructions.
+        connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, QUERY_MAX_VALUE_BYTES)
+        connection.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, QUERY_MAX_COLUMNS)
+        connection.setlimit(sqlite3.SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 256)
+        connection.setlimit(sqlite3.SQLITE_LIMIT_VDBE_OP, 2_000_000)
+        connection.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 100)
 
         def authorizer(action, arg1, arg2, db_name, source):
             if action in (
@@ -114,11 +138,34 @@ def query_read_only(db_path: Path, sql: str) -> list[list[Any]]:
             return sqlite3.SQLITE_OK
 
         connection.set_authorizer(authorizer)
-        rows = connection.execute(sql).fetchall()
-        return [
-            [value.hex() if isinstance(value, bytes) else value for value in row]
-            for row in rows
-        ]
+        deadline = time.monotonic() + QUERY_DEADLINE_SECONDS
+
+        def progress() -> int:
+            return 1 if time.monotonic() >= deadline else 0
+
+        # Called every 1000 VM instructions; returning non-zero aborts
+        # the statement with sqlite3.OperationalError("interrupted").
+        connection.set_progress_handler(progress, 100)
+        cursor = connection.execute(sql)
+        result: list[list[Any]] = []
+        total = 0
+        for row in cursor:
+            if len(result) >= QUERY_MAX_ROWS:
+                raise sqlite3.OperationalError(
+                    f"query result exceeds {QUERY_MAX_ROWS} rows"
+                )
+            converted: list[Any] = []
+            for value in row:
+                if isinstance(value, bytes):
+                    value = value.hex()
+                # Charge the JSON serialization the caller/observe
+                # path will actually produce (escapes included).
+                total += len(json.dumps(value)) + 2
+                if total > QUERY_MAX_RESULT_BYTES:
+                    raise sqlite3.OperationalError("query result exceeds size limit")
+                converted.append(value)
+            result.append(converted)
+        return result
 
 
 def response_for(decision: Decision) -> dict[str, Any]:

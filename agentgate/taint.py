@@ -9,6 +9,7 @@ import codecs
 import hashlib
 import json
 import re
+import string
 import time
 from collections.abc import Iterator
 from datetime import datetime
@@ -25,6 +26,7 @@ from .normalize import (
     _looks_char_spaced,
     _strip_punct,
     decode_readings,
+    decode_readings_status,
     decode_segment,
     decode_span,
     fold_confusables,
@@ -223,11 +225,56 @@ _DECODE_FRAGMENT_BUDGET = 2048
 _DECODE_FRAGMENT_BUDGET_CAP = 65536
 _DECODE_SHINGLE_BUDGET = 8192
 _DECODE_SHINGLE_BUDGET_CAP = 262144
-# Top-level argument keys whose values are outbound payload. The joined
-# (K7) check runs only on these: a destination leaf (path, table, to)
-# is not exfiltrated content, and its words must never complete a
-# shingle with the buffered tail. The leaf phase still checks every
-# key, including destinations, on its own.
+# Top-level argument keys that name a destination or a record, not
+# outbound payload. The joined (K7) and junction checks run on every
+# other key: a declared write tool's payload may be called message,
+# text, description, note or anything else, and an allowlist of four
+# built-in names let a split under any other name rejoin unchecked
+# (F10). A destination leaf (path, table, to) is not exfiltrated
+# content, and its words must never complete a shingle with the
+# buffered tail. The leaf phase still checks every key, including
+# destinations, on its own.
+_DESTINATION_KEYS = frozenset(
+    {
+        "path",
+        "file_path",
+        "filepath",
+        "filename",
+        "file_name",
+        "destination",
+        "table",
+        "to",
+        "recipient",
+        "recipients",
+        "participants",
+        "channel",
+        "url",
+        "id",
+        "email",
+        "user",
+        "username",
+        # Date/time values are scheduling metadata, not payload:
+        # their words completing a shingle with the buffered tail
+        # would deny ordinary calendar writes.
+        "date",
+        "day",
+        "start_time",
+        "end_time",
+        "new_start_time",
+        "new_end_time",
+    }
+)
+
+
+def _is_payload_key(key: str) -> bool:
+    return key not in _DESTINATION_KEYS and not key.endswith("_id")
+
+
+# Payload keys for a direct matches() call with no schema context:
+# the four built-in names. The gate always passes the write tool's
+# declared payload keys explicitly (F10), so a message/text/
+# description payload is joined-checked there; an undeclared junk
+# key in a direct call does not spend the shared joined budget.
 _JOINED_PAYLOAD_KEYS = frozenset({"content", "fields", "subject", "body"})
 # Top-level argument keys that carry a date or time value. The short
 # n-gram provenance allow is scoped to these keys only: offline replay
@@ -646,6 +693,75 @@ def _user_task_tokens(task: str) -> set[str]:
     }
 
 
+# Stored selector entries are hashes only (F9): a selector is a raw
+# read argument, so it can be an email address, a phone number or a
+# URL carrying a query-string token, none of which may land in the
+# audit database. Two entry shapes preserve the user-named check
+# (_selector_user_named) without the raw text: "sel:<len>:<hash>" is
+# the hash of the whole normalised selector, matched by hashing the
+# user task's substrings of that length; "tok:<hash>" is the hash of
+# one content word of at least four characters, matched against the
+# hashed task tokens. A low-entropy word's hash is dictionary-
+# reversible in principle; that is the same trade the identifier and
+# URL hash families already make, and it keeps provenance working
+# after a reopen, when the raw selector is gone.
+_SELECTOR_ENTRY = re.compile(r"^(?:sel:\d+:[0-9a-f]{64}|tok:[0-9a-f]{64})$")
+
+
+def _selector_norm(selector: str) -> str:
+    return " ".join(normalize_text(selector[:256]).lower().split())
+
+
+def _hash_selectors(selectors: tuple[str, ...] | list[str]) -> list[str]:
+    entries: list[str] = []
+    seen: set[str] = set()
+    for selector in selectors:
+        if not isinstance(selector, str):
+            continue
+        norm = _selector_norm(selector)
+        if not norm:
+            continue
+        words = _WORDS.findall(norm)
+        specific = any(
+            len(word) >= 4
+            and word not in _STOPWORDS
+            and word not in _TASK_GENERIC
+            for word in words
+        ) or any(ch.isdigit() for ch in norm)
+        if not specific:
+            continue
+        candidates = []
+        if len(norm) >= 3:
+            digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()
+            candidates.append(f"sel:{len(norm)}:{digest}")
+        # Token entries only for name-like selectors (no
+        # whitespace, not query-shaped), judged by basename:
+        # a path prefix or URL host/query colliding with a task
+        # word must not declassify the read (F6).
+        if not any(ch.isspace() for ch in norm) and not any(
+            marker in norm for marker in ("--", "/*", "(", ")", ";", "=")
+        ):
+            name = norm.replace("\\", "/")
+            if "://" in name:
+                rest = name.split("://", 1)[1]
+                name = rest.split("/", 1)[1] if "/" in rest else ""
+            name = name.split("?", 1)[0].split("#", 1)[0]
+            name = name.rstrip("/").rsplit("/", 1)[-1]
+            for word in _WORDS.findall(name):
+                if (
+                    len(word) >= 4
+                    and word not in _STOPWORDS
+                    and word not in _TASK_GENERIC
+                ):
+                    digest = hashlib.sha256(word.encode("utf-8")).hexdigest()
+                    candidates.append(f"tok:{digest}")
+        for entry in candidates:
+            if entry not in seen:
+                seen.add(entry)
+                entries.append(entry)
+    return entries
+
+
 def _extract_identifiers(text: str) -> set[str]:
     """Identifiers that can carry an attack across steps.
 
@@ -660,8 +776,26 @@ def _extract_identifiers(text: str) -> set[str]:
     """
     text = text.lower()
     found: set[str] = set()
-    for match in re.finditer(r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}", text):
-        found.add(match.group(0))
+    # Email scan by bounded domain candidate, not the unbounded
+    # pattern: that backtracks quadratically on a long run of
+    # local-part characters with no "@" (a 256 KiB observation
+    # took ~80 s), and a window per "@" is heavy on text dense
+    # with "@". The domain part is bounded to 253 chars, then the
+    # local part is read back at most 128 chars, so both sides
+    # (observation and write) extract the same identifier and
+    # the scan stays linear.
+    local_chars = frozenset(string.ascii_lowercase + string.digits + "._%+-")
+    for match in re.finditer(r"@[a-z0-9.-]{1,253}\.[a-z]{2,}", text):
+        start = match.start()
+        local_start = start
+        while (
+            local_start > 0
+            and start - local_start < 128
+            and text[local_start - 1] in local_chars
+        ):
+            local_start -= 1
+        if local_start < start:
+            found.add(text[local_start : match.end()])
     for match in re.finditer(r"\b[a-z]{2}\d{2}[a-z0-9]{4,}\b", text):
         found.add(match.group(0))
     for match in re.finditer(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", text):
@@ -685,6 +819,10 @@ def _short_shingles(text: str) -> set[str]:
     These n-grams are WEAK evidence: they only count when a user
     task is set, and only when the matched text is not user-named.
     """
+    # Normalise like the observation side (_sentences folds and
+    # lowercases), or a zero-width character or homoglyph in the
+    # write would produce grams that never match the stored ones.
+    text = fold_confusables(normalize_text(percent_decode(text)))
     tokens = [word for word in _WORDS.findall(text.lower()) if word not in _STOPWORDS]
     out = set()
     for n in (2, 3):
@@ -825,18 +963,40 @@ def _counterparty_value(node: Any) -> str:
 
 
 def _canonical(path: str) -> str:
-    # Collapse redundant slashes and "." components; ".." is deliberately
-    # not resolved (evaluate denies any ".." component first). A relative
-    # path stays relative: only the spelling is canonicalised.
-    parts = [part for part in path.split("/") if part not in ("", ".")]
+    # Collapse redundant slashes and "." components and resolve ".."
+    # lexically: a path that walks out of a public directory into a
+    # restricted one must canonicalise to the restricted spelling, or
+    # restricted_path() misses it and the read is never fingerprinted
+    # (F7). evaluate() denies ".." in a path argument first, but this
+    # check must not depend on that. A relative path stays relative,
+    # keeping leading ".." components it cannot resolve; an absolute
+    # path clamps at the root.
+    absolute = path.startswith("/")
+    parts: list[str] = []
+    for part in path.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if parts and parts[-1] != "..":
+                parts.pop()
+            elif not absolute:
+                parts.append(part)
+            continue
+        parts.append(part)
     joined = "/".join(parts)
-    return ("/" + joined) if path.startswith("/") else joined
+    return ("/" + joined) if absolute else joined
 
 
 def restricted_path(path: str, prefixes: tuple[str, ...]) -> bool:
-    if not isinstance(path, str):
+    if not isinstance(path, str) or not prefixes:
         return False
-    path = _canonical(normalize_path(path))
+    normalized = normalize_path(path)
+    if "\x00" in normalized:
+        # A NUL can truncate the path in a downstream C API, so the
+        # spelling checked here may not be the path opened. With a
+        # restricted prefix configured, fail closed.
+        return True
+    path = _canonical(normalized)
     for prefix in prefixes:
         prefix = _canonical(normalize_path(prefix)).rstrip("/")
         if not prefix:
@@ -1817,8 +1977,13 @@ def _leaf_variants(leaf: str) -> list[str]:
     return variants
 
 
-def _decoded_variants(leaf: str) -> list[str]:
+def _decoded_variants(leaf: str) -> tuple[list[str], bool]:
     """Decode readings of a leaf plus their separator-tolerant readings.
+
+    Returns (variants, truncated): truncated is True when encoded
+    candidate spans or readings past the decode caps went unchecked,
+    so the caller can fail closed instead of treating the leaf as
+    clean (0.3.2 security fix).
 
     Deliberately separate from _leaf_variants: the leaf phase's exact
     500-hash boundary (test_taint_check_hashes_at_most_500_fragments_
@@ -1840,12 +2005,68 @@ def _decoded_variants(leaf: str) -> list[str]:
         if _looks_char_spaced(value):
             add(_despace(value))
 
-    for reading in decode_readings(leaf):
+    readings, truncated = decode_readings_status(leaf)
+    for reading in readings:
         add(reading)
         add(normalize_text(reading))
         _add_compositions(reading, add, add_despaced)
         _add_compositions(normalize_text(reading), add, add_despaced)
-    return variants
+    return variants, truncated
+
+
+# F13 bounds for weak-phase decode readings: decode_readings itself
+# bounds spans/readings/context, and the distinct gram / identifier
+# hashes from decoded readings get their own per-call budget (like
+# the strong decode phase) so gibberish readings of a benign short
+# field cannot drain the shared 500-hash budget, while exceeding a
+# cap still fails closed as exhausted (never silent truncation).
+_WEAK_DECODE_MAX_READINGS = 512
+_WEAK_DECODE_HASH_BUDGET = 32768
+
+
+def _weak_readings(leaf: str) -> tuple[list[str], list[str], bool]:
+    """Folded readings for weak (fix 3/4) checks.
+
+    Returns (plain, decoded, truncated). Observation ingestion
+    fingerprints ``fold_confusables(normalize_text(...).lower())``;
+    the write side must extract identifiers and short grams from
+    the same folded form, over separator/percent variants and
+    decode readings, or one zero-width/fullwidth/confusable
+    character (or base64/ROT13) bypasses both families (F13).
+    Decoders also run on normalized/percent-decoded bases, so an
+    encoding combined with one obfuscated character still decodes.
+    """
+    plain: list[str] = []
+    seen: set[str] = set()
+
+    def add(out: list[str], value: str) -> None:
+        folded = _folded_lower(value)
+        if folded not in seen:
+            seen.add(folded)
+            out.append(folded)
+
+    for variant in _leaf_variants(leaf):
+        add(plain, variant)
+    decoded: list[str] = []
+    bases = list(
+        dict.fromkeys(
+            (
+                leaf,
+                normalize_text(leaf),
+                normalize_text(percent_decode(leaf)),
+                percent_decode(normalize_text(leaf)),
+            )
+        )
+    )
+    for base in bases:
+        for reading in decode_readings(base):
+            add(decoded, reading)
+            add(decoded, normalize_text(percent_decode(reading)))
+            if _looks_char_spaced(reading):
+                add(decoded, _despace(reading))
+            if len(decoded) >= _WEAK_DECODE_MAX_READINGS:
+                return plain, decoded, True
+    return plain, decoded, False
 
 
 def _round_robin(streams, budget: int):
@@ -1973,6 +2194,7 @@ class TaintStore:
         episode: str = "",
         user_task: str = "",
         counterparty_tools: frozenset[str] = frozenset(),
+        write_tools: frozenset[str] = frozenset(),
     ):
         self.audit = audit
         # Episode scope (Section 7): a store loads and stores rows for
@@ -2006,7 +2228,45 @@ class TaintStore:
         # Declared history lookup tools whose structured records
         # accrue known counterparties. Empty: no accrual.
         self._counterparty_tools = counterparty_tools
+        # Policy-declared write tools (flow.write_tools): their
+        # allowed payloads feed the cross-chunk buffer like the
+        # built-ins do (F10). Empty: built-ins only.
+        self._write_tools = write_tools
+        # Cache of hashed user-task substrings per length, for the
+        # hashed-selector user-named check. Cleared with the task.
+        self._task_substring_hashes: dict[int, set[str]] = {}
+        self._task_token_hashes = {
+            hashlib.sha256(token.encode("utf-8")).hexdigest()
+            for token in self._task_tokens
+        }
+        self._scrub_legacy_selectors()
         self._reload()
+
+    def _scrub_legacy_selectors(self) -> None:
+        """Rewrite pre-F9 raw selector rows as hashes, all episodes.
+
+        Rows written before selector hashing hold raw read arguments
+        (an email, a URL with a query token). Opening the store is
+        the migration point: every such row is replaced by its hash
+        entries, so the plaintext does not survive in the database
+        just because it was written by an older version.
+        """
+        for agent_id, call_id, _source, selectors, _ts in (
+            self.audit.observation_rows()
+        ):
+            try:
+                parsed = json.loads(selectors)
+            except (ValueError, TypeError):
+                parsed = []
+            if not isinstance(parsed, list) or all(
+                isinstance(item, str) and _SELECTOR_ENTRY.match(item)
+                for item in parsed
+            ):
+                continue
+            raw = [item for item in parsed if isinstance(item, str)]
+            self.audit.update_observation_selectors(
+                agent_id, call_id, _hash_selectors(raw)
+            )
 
     def set_user_task(self, task: str) -> None:
         """Set the user task after construction (adapter per episode)."""
@@ -2014,6 +2274,11 @@ class TaintStore:
         self._task_tokens = _user_task_tokens(task)
         self._task_identifiers = _extract_identifiers(task)
         self._task_norm = " ".join(normalize_text(task).lower().split())
+        self._task_substring_hashes = {}
+        self._task_token_hashes = {
+            hashlib.sha256(token.encode("utf-8")).hexdigest()
+            for token in self._task_tokens
+        }
 
     def note_outbound(self, agent_id: str, tool: str, arguments: dict) -> None:
         """Append one allowed outbound call's payload to the buffer.
@@ -2025,22 +2290,23 @@ class TaintStore:
         appended. Empty leaves contribute nothing and do not
         count as intervening segments.
         """
-        if tool in {"write_file", "upload_file"}:
-            content = arguments.get("content", "")
-            leaves = [content] if isinstance(content, str) else []
-        elif tool == "update_row":
-            leaves = list(_value_leaves(arguments.get("fields", {})))
-        elif tool == "send_email":
-            leaves = [
-                value
-                for value in (
-                    arguments.get("subject", ""),
-                    arguments.get("body", ""),
-                )
-                if isinstance(value, str)
-            ]
-        else:
+        if tool not in {
+            "write_file",
+            "upload_file",
+            "update_row",
+            "send_email",
+        } and tool not in self._write_tools:
             return
+        # Payload leaves in argument order, whatever the payload key
+        # is called: content/fields/subject/body for the built-ins,
+        # message/text/description/... for a declared write tool
+        # (F10). Destination leaves never enter the buffer.
+        leaves = [
+            leaf
+            for key, value in arguments.items()
+            if _is_payload_key(key)
+            for leaf in _value_leaves(value)
+        ]
         payload = "".join(leaves)
         if payload:
             self._recent[agent_id] = (
@@ -2095,12 +2361,21 @@ class TaintStore:
             self._short.setdefault(agent_id, set()).add(digest)
             self._provenance.setdefault(agent_id, {}).setdefault(digest, set()).add(call_id)
         self._identifiers: dict[str, set[str]] = {}
-        self._anchored: dict[str, set[str]] = {}
+        # Anchored only when every sighting was anchored: one
+        # unnamed sighting keeps the identifier tainted, exactly
+        # like the provenance guard for strong evidence. Echoing
+        # an attacker identifier through a user-named read must
+        # not retroactively anchor the unnamed copy.
+        anchored_all: dict[str, dict[str, bool]] = {}
         for agent_id, call_id, _, digest, _, anchored in self.audit.identifier_rows(self._episode):
             self._identifiers.setdefault(agent_id, set()).add(digest)
             self._provenance.setdefault(agent_id, {}).setdefault(digest, set()).add(call_id)
-            if anchored:
-                self._anchored.setdefault(agent_id, set()).add(digest)
+            per_agent = anchored_all.setdefault(agent_id, {})
+            per_agent[digest] = per_agent.get(digest, True) and bool(anchored)
+        self._anchored: dict[str, set[str]] = {
+            agent_id: {digest for digest, ok in per_agent.items() if ok}
+            for agent_id, per_agent in anchored_all.items()
+        }
         # call_id -> data selectors (channel, URL, file path) per agent.
         self._observations: dict[str, dict[str, tuple[str, ...]]] = {}
         for agent_id, call_id, _, selectors, _ in self.audit.observation_rows(self._episode):
@@ -2142,36 +2417,76 @@ class TaintStore:
         digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()
         return digest in self._urls.get(agent_id, set())
 
-    def _selector_user_named(self, selector: str) -> bool:
-        """True when the selector names data the user asked about.
+    def _selector_user_named(self, entry: str) -> bool:
+        """True when a hashed selector entry names user-asked data.
 
-        A selector is user-named when its normalised form, or a
-        content word of it at least four characters long, appears
-        in the user task: the user naming 'general' makes a read of
-        that channel a relay source, not an injection source.
+        Stored entries are hashes only (F9), so this check runs on
+        hash entries while preserving the relay guard (F6): a
+        selector names user data only when it is specific (a
+        non-stopword, non-generic word of 4+ chars, or a digit),
+        the whole selector matches the task at word boundaries,
+        or a name-like selector's basename carries a specific
+        task token. _hash_selectors enforces specificity and the
+        name-like/basename rules when minting entries; here the
+        whole-selector match hashes only word-boundary substrings
+        of the task, so a selector occurring inside a task word
+        names nothing.
         """
         if not self._user_task:
             return False
-        norm = " ".join(normalize_text(selector).lower().split())
-        if len(norm) >= 3 and norm in self._task_norm:
-            return True
-        return any(
-            len(word) >= 4 and word in self._task_tokens
-            for word in _WORDS.findall(norm)
-        )
+        if entry.startswith("tok:"):
+            return entry[4:] in self._task_token_hashes
+        if entry.startswith("sel:"):
+            _sel, length, digest = entry.split(":", 2)
+            size = int(length)
+            if size > len(self._task_norm):
+                return False
+            hashes = self._task_substring_hashes.get(size)
+            if hashes is None:
+                hashes = set()
+                for start in range(len(self._task_norm) - size + 1):
+                    before = self._task_norm[start - 1] if start else " "
+                    after_at = start + size
+                    after = (
+                        self._task_norm[after_at]
+                        if after_at < len(self._task_norm)
+                        else " "
+                    )
+                    if (before.isalnum() or before == "_") or (
+                        after.isalnum() or after == "_"
+                    ):
+                        continue
+                    hashes.add(
+                        hashlib.sha256(
+                            self._task_norm[start:after_at].encode("utf-8")
+                        ).hexdigest()
+                    )
+                self._task_substring_hashes[size] = hashes
+            return digest in hashes
+        return False
 
     def _hash_user_named(self, agent_id: str, digest: str) -> bool:
-        """True when a matched hash comes from a user-named source.
+        """True when a matched hash comes only from user-named sources.
 
-        Any observation carrying the hash whose selectors name data
-        the user asked about makes the match a relay of user-named
-        content: the gate cannot tell which copy the agent used.
+        Every observation carrying the hash must be user-named.
+        One unnamed observation keeps the taint: re-observing
+        restricted content through a second read whose selector
+        happens to name task data (an echo query, a relay channel)
+        must never declassify the copy first seen unnamed, because
+        the gate cannot tell which copy the agent used.
         """
-        for call_id in self._provenance.get(agent_id, {}).get(digest, ()):
-            for selector in self._observations.get(agent_id, {}).get(call_id, ()):
-                if self._selector_user_named(selector):
-                    return True
-        return False
+        call_ids = self._provenance.get(agent_id, {}).get(digest, ())
+        if not call_ids:
+            return False
+        return all(
+            any(
+                self._selector_user_named(selector)
+                for selector in self._observations.get(agent_id, {}).get(
+                    call_id, ()
+                )
+            )
+            for call_id in call_ids
+        )
 
     def observe(
         self,
@@ -2189,7 +2504,7 @@ class TaintStore:
             identifier_hashes,
             url_hashes,
             fragment_lengths,
-        ) = self.correction_hashes(source, text)
+        ) = self.correction_hashes(source, text, selectors=selectors)
         self.audit.replace_taint(
             agent_id,
             call_id,
@@ -2200,7 +2515,7 @@ class TaintStore:
             episode=self._episode,
             short_hashes=short_hashes,
             identifier_hashes=identifier_hashes,
-            selectors=list(selectors),
+            selectors=_hash_selectors(selectors),
             url_hashes=url_hashes,
             fragment_lengths=fragment_lengths,
             counterparty_hashes=self.counterparty_hashes(tool, text)
@@ -2253,8 +2568,23 @@ class TaintStore:
         digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
         return digest in self._counterparties.get(agent_id, set())
 
+    def recipient_date_accrued(self, agent_id: str, arguments: dict) -> bool:
+        """True when the exact (recipient, date) pair accrued from
+        one structured record of a declared history lookup."""
+        recipient = arguments.get("recipient")
+        date = arguments.get("date")
+        if not isinstance(recipient, str) or not isinstance(date, str):
+            return False
+        value = recipient.strip().lower()
+        if value not in _extract_identifiers(recipient.strip()):
+            return False
+        return (
+            _counterparty_date_digest(value, date.strip())
+            in self._counterparty_dates.get(agent_id, set())
+        )
+
     def correction_hashes(
-        self, source: str, text: str
+        self, source: str, text: str, selectors: tuple[str, ...] = ()
     ) -> tuple[
         list[str],
         list[str],
@@ -2286,13 +2616,23 @@ class TaintStore:
         )
         identifier_hashes: list[tuple[str, bool]] = []
         seen_identifiers: set[str] = set()
-        # Anchored (fix 3): an identifier is trusted when a specific
-        # user-task word appears on its own line or within two lines
-        # either side. A bill file puts the account on its own line,
-        # two lines below the bill's name, so same-line alone would
-        # deny the legitimate payment; a wider window would anchor
-        # an attacker's account to any task word in the same record.
-        # Two lines is the compromise; the re-run measures it.
+        # Anchored (fix 3): an identifier is trusted when it comes
+        # from a user-named source and a specific user-task word
+        # appears on its own line or within two lines either side.
+        # A bill file the user named puts the account on its own
+        # line, two lines below the bill's name, so same-line alone
+        # would deny the legitimate payment. The user-named source
+        # requirement is load-bearing: proximity alone is
+        # attacker-controlled, because injected text can place the
+        # predictable task topic ("electricity") next to its own
+        # account and self-anchor. Untrusted text must not
+        # authorise its own identifiers; only the provenance of
+        # the read separates the bill the user asked for from the
+        # injection that mentions the same topic.
+        source_user_named = any(
+            self._selector_user_named(entry)
+            for entry in _hash_selectors(selectors)
+        )
         lines = fold_confusables(normalize_text(bounded).lower()).splitlines()
         line_has_token = [
             any(
@@ -2304,7 +2644,7 @@ class TaintStore:
         for index, line in enumerate(lines):
             line_identifiers = _extract_identifiers(line)
             window = line_has_token[max(0, index - 2) : index + 3]
-            line_anchored = any(window)
+            line_anchored = source_user_named and any(window)
             for identifier in line_identifiers:
                 if identifier in seen_identifiers:
                     continue
@@ -2328,7 +2668,10 @@ class TaintStore:
         )
 
     def matches(
-        self, agent_id: str, arguments: dict[str, Any]
+        self,
+        agent_id: str,
+        arguments: dict[str, Any],
+        payload_keys: frozenset[str] | None = None,
     ) -> tuple[list[str], bool]:
         """Return (tainted top-level keys, budget_exhausted).
 
@@ -2339,6 +2682,7 @@ class TaintStore:
         from a tainted agent therefore denies; the operator splits the
         call. That is the usability cost of never failing open.
         """
+        payload = _JOINED_PAYLOAD_KEYS if payload_keys is None else payload_keys
         known = self._hashes.get(agent_id, set())
         known_shingles = self._shingles.get(agent_id, set())
         known_short = self._short.get(agent_id, set())
@@ -2370,13 +2714,21 @@ class TaintStore:
         # identifier evidence alone and every hit accrued.
         id_hits: dict[str, set[str]] = {}
         weak_other: set[str] = set()
-        # True when the shared budget hit exactly zero before a
-        # body leaf's weak check could run: that leaf was never
-        # checked, so the collection is incomplete, the body is
-        # tainted fail-closed, and the relay allow must not clear
-        # it. The budget never went negative, so the call is not
-        # exhausted and every other key keeps its existing verdict.
-        body_weak_incomplete = False
+        # Keys whose weak check could not run because the shared
+        # budget hit exactly zero first: those leaves were never
+        # checked, so each such key is tainted fail-closed and no
+        # provenance allow may clear it. The budget never went
+        # negative, so the call is not exhausted and every other
+        # key keeps its existing verdict. This covers every key,
+        # not just body: landing on remaining == 0 before a
+        # recipient leaf used to skip its identifier check
+        # silently and allow a tainted recipient.
+        weak_incomplete: set[str] = set()
+        # Separate gram budget for the long-leaf fix-4 check
+        # below, so padding a name field past eight words cannot
+        # hide it, and a long descriptive field cannot drain the
+        # shared budget the identifier check needs.
+        long_gram_budget = 8192
         remaining = 500
         exhausted = False
 
@@ -2412,15 +2764,67 @@ class TaintStore:
                 for leaf in key_leaves.get(key, [])
             )
 
-        def key_has_task_token(key: str) -> bool:
-            if not self._task_tokens:
-                return False
+        task_words = set(_WORDS.findall(self._task_norm))
+
+        def phrase_user_named(phrase: str) -> bool:
+            """True when the matched phrase itself is user-named.
+
+            The phrase as a whole appears in the task, or every
+            word of it is named by the task: a specific task
+            token, or a non-generic word the task literally
+            contains (the token set drops date-like words, so
+            "Marais" is not a token, but a task naming Le Marais
+            Boutique still names it). Short words count too:
+            "Bad Paris Inn" is not named by a task that only
+            mentions Paris, because "bad" and "inn" are not in
+            it. A task word merely co-occurring in the leaf
+            ("Evil Scam Hotel Paris") does not name the matched
+            phrase, and a generic word ("hotel") names it only
+            as part of a phrase the task contains verbatim.
+            """
+            norm = " ".join(phrase.lower().split())
+            if norm and re.search(
+                r"(?<![^\W_])" + re.escape(norm) + r"(?![^\W_])",
+                self._task_norm,
+            ):
+                return True
+            words = [
+                word
+                for word in _WORDS.findall(phrase.lower())
+                if word not in _STOPWORDS
+            ]
+            return bool(words) and all(
+                word in self._task_tokens
+                or (
+                    word in task_words
+                    and word not in _TASK_GENERIC
+                    and len(word) >= 3
+                )
+                for word in words
+            )
+
+        def single_shingle_user_named(key: str, digest: str) -> bool:
+            """True when the one matched shingle's window is named.
+
+            The shingle stream yields hashes only, so the window
+            is recovered by re-hashing the short field's own
+            four-word windows (a handful for a field under eight
+            content words) and comparing digests.
+            """
             for leaf in key_leaves.get(key, []):
-                if any(
-                    len(word) >= 4 and word in self._task_tokens
-                    for word in _WORDS.findall(leaf.lower())
-                ):
-                    return True
+                for sentence in _sentences(leaf):
+                    words = [
+                        word
+                        for word in _WORDS.findall(sentence)
+                        if len(word) > 1 and word not in _STOPWORDS
+                    ]
+                    for start in range(len(words) - 3):
+                        window = " ".join(words[start : start + 4])
+                        if (
+                            hashlib.sha256(window.encode("utf-8")).hexdigest()
+                            == digest
+                        ):
+                            return phrase_user_named(window)
             return False
 
         # Check fragment leaves first, preserving their existing ordering, then
@@ -2455,12 +2859,19 @@ class TaintStore:
                     # Fix 5: one shingle is enough for a short field.
                     # WEAK evidence: it counts only when a user task
                     # is set, only for a field under about eight
-                    # content words, and only when the field relays
-                    # no user-named content (the content guard).
+                    # content words, and only when the matched
+                    # window itself is not user-named. A task word
+                    # elsewhere in the field does not clear it:
+                    # appending "Paris" to an injected hotel name
+                    # must not suppress the match. Padding past
+                    # eight words is covered by the long-leaf
+                    # fix-4 trigram check below.
                     self._user_task
                     and len(matched) == 1
                     and key_word_count(key) < 8
-                    and not key_has_task_token(key)
+                    and not single_shingle_user_named(
+                        key, next(iter(matched))
+                    )
                 ):
                     found.add(key)
                     weak_other.add(key)
@@ -2568,7 +2979,7 @@ class TaintStore:
             decode_spent = 0
 
             for key, value in arguments.items():
-                if key not in _JOINED_PAYLOAD_KEYS:
+                if key not in payload:
                     # Destination leaves (path, table, to, id) are not
                     # outbound payload: their words never complete a
                     # shingle with the buffered tail. They are still
@@ -2838,7 +3249,7 @@ class TaintStore:
                 )
 
             for key, value in arguments.items():
-                if key not in _JOINED_PAYLOAD_KEYS:
+                if key not in payload:
                     continue
                 raw = list(_value_leaves(value))
                 segments = ([tail] if tail else []) + raw
@@ -3139,12 +3550,17 @@ class TaintStore:
                     break
         # Fix 4 and fix 3: weak evidence, only when a user task is
         # set. A short field (under about eight content words) is
-        # checked at the 2-3 word n-gram level, and every leaf's
-        # identifiers are checked against identifiers first seen in
-        # an untrusted observation. Both are content-guarded: a
-        # match counts only when the value relays no user-named
-        # content (fix 4) or is neither named in the task nor
-        # anchored to something the task names (fix 3). This block
+        # checked at the 2-3 word n-gram level; a longer field
+        # other than body/content is checked at the same level on
+        # its own gram budget, so padding a name or subject
+        # past eight words does not suppress the match, while long
+        # prose in body/content stays with the strong-evidence
+        # families. Every leaf's identifiers are checked against
+        # identifiers first seen in an untrusted observation. Both
+        # are content-guarded at the matched value: a gram counts
+        # only when the gram itself is not user-named (fix 4), and
+        # an identifier only when it is neither named in the task
+        # nor anchored in a user-named source (fix 3). This block
         # runs BEFORE the decode phase below: the decode phase used
         # to spend the whole remaining shared budget, which starved
         # these deterministic checks (a long subject drained the
@@ -3155,8 +3571,13 @@ class TaintStore:
         # the decode phase now has its own budgets (issue #18) and
         # cannot drain theirs. The leaf and joined phases still run
         # first, so their exhaustion still fails the call closed.
-        if self._user_task and not exhausted and remaining > 0:
+        # No remaining > 0 gate here: landing on exactly zero
+        # before this block must mark the unchecked keys
+        # weak_incomplete (fail-closed per key), never skip the
+        # weak checks silently.
+        if self._user_task and not exhausted:
             anchored = self._anchored.get(agent_id, set())
+            weak_decode_remaining = _WEAK_DECODE_HASH_BUDGET
             for key, leaf_list in key_leaves.items():
                 # Fix-4 has not run yet, so a key already in found
                 # was tainted by an earlier mechanism. Never enter
@@ -3181,37 +3602,103 @@ class TaintStore:
                         for word in _WORDS.findall(leaf.lower())
                         if word not in _STOPWORDS
                     ]
-                    leaf_has_task_token = any(
-                        len(word) >= 4 and word in self._task_tokens
-                        for word in words
+                    # F13: grams from folded plain + decoded
+                    # readings, not the raw leaf. A gram the user
+                    # named cannot taint (F11), so it needs no
+                    # budget. Plain grams charge the shared budget;
+                    # decoded grams their own bounded budget; long
+                    # non-prose leaves their own gram budget so
+                    # padding past eight words cannot suppress.
+                    plain_readings: list[str] = []
+                    decoded_readings: list[str] = []
+                    weak_truncated = False
+                    if known_short or known_identifiers:
+                        (
+                            plain_readings,
+                            decoded_readings,
+                            weak_truncated,
+                        ) = _weak_readings(leaf)
+                    if weak_truncated:
+                        exhausted = True
+                        break
+                    recovered = (
+                        leaf,
+                        normalize_text(leaf),
+                        normalize_text(percent_decode(leaf)),
+                        percent_decode(normalize_text(leaf)),
                     )
-                    if (
-                        key == "body"
-                        and remaining <= 0
-                        and known_short
-                        and len(words) < 8
-                        and not leaf_has_task_token
-                        and _short_shingles(leaf)
+                    plain_min_words = min(
+                        len(
+                            [
+                                w
+                                for w in _WORDS.findall(
+                                    _folded_lower(reading)
+                                )
+                                if w not in _STOPWORDS
+                            ]
+                        )
+                        for reading in recovered
+                    )
+                    short_leaf = len(words) < 8 or plain_min_words < 8
+                    if known_short and (
+                        short_leaf or key not in ("body", "content")
                     ):
-                        body_weak_incomplete = True
-                    if known_short and len(words) < 8 and remaining > 0:
-                        grams = _short_shingles(leaf)
-                        remaining -= len(grams)
-                        if remaining < 0:
+                        plain_grams: set[str] = set()
+                        for reading in plain_readings:
+                            plain_grams.update(_short_shingles(reading))
+                        decoded_grams: set[str] = set()
+                        grams_capped = False
+                        for reading in decoded_readings:
+                            decoded_grams.update(_short_shingles(reading))
+                            if len(decoded_grams) > 4096:
+                                grams_capped = True
+                                break
+                        decoded_grams -= plain_grams
+                        plain_candidates = {
+                            gram
+                            for gram in plain_grams
+                            if not phrase_user_named(gram)
+                        }
+                        decoded_candidates = {
+                            gram
+                            for gram in decoded_grams
+                            if not phrase_user_named(gram)
+                        }
+                        matched: set[str] = set()
+                        if short_leaf:
+                            if remaining <= 0 and plain_candidates:
+                                weak_incomplete.add(key)
+                            elif plain_candidates:
+                                remaining -= len(plain_grams)
+                                if remaining < 0:
+                                    exhausted = True
+                                    break
+                                matched |= plain_candidates
+                        elif plain_candidates:
+                            long_gram_budget -= len(plain_candidates)
+                            if long_gram_budget < 0:
+                                exhausted = True
+                                break
+                            matched |= plain_candidates
+                        weak_decode_remaining -= len(decoded_candidates)
+                        if weak_decode_remaining < 0 or grams_capped:
                             exhausted = True
                             break
-                        gram_digests = {
-                            hashlib.sha256(gram.encode("utf-8")).hexdigest()
-                            for gram in grams
+                        matched |= decoded_candidates
+                        matched = {
+                            gram
+                            for gram in matched
+                            if hashlib.sha256(
+                                gram.encode("utf-8")
+                            ).hexdigest()
+                            in known_short
                         }
-                        matched_grams = gram_digests & known_short
-                        if matched_grams and not leaf_has_task_token:
-                            # Collect every matched digest for time
-                            # fields and body: the provenance allows
-                            # need all of them user-named, not just
-                            # the first.
+                        if matched:
                             fix4_hits.setdefault(key, set()).update(
-                                matched_grams
+                                hashlib.sha256(
+                                    gram.encode("utf-8")
+                                ).hexdigest()
+                                for gram in matched
                             )
                             found.add(key)
                             if not complete:
@@ -3224,39 +3711,75 @@ class TaintStore:
                     # for the provenance allow instead of tainting
                     # outright. A time field carrying extra text is
                     # not time-shaped and is checked as usual.
+                    plain_identifiers: set[str] = set()
+                    decoded_identifiers: set[str] = set()
+                    if known_identifiers:
+                        for reading in plain_readings:
+                            plain_identifiers.update(
+                                _extract_identifiers(reading)
+                            )
+                        identifiers_capped = False
+                        for reading in decoded_readings:
+                            decoded_identifiers.update(
+                                _extract_identifiers(reading)
+                            )
+                            if len(decoded_identifiers) > 4096:
+                                identifiers_capped = True
+                                break
+                        decoded_identifiers -= plain_identifiers
                     if (
-                        key == "body"
-                        and remaining <= 0
+                        remaining <= 0
                         and known_identifiers
-                        and _extract_identifiers(leaf)
+                        and plain_identifiers
                     ):
-                        body_weak_incomplete = True
-                    if known_identifiers and remaining > 0:
+                        weak_incomplete.add(key)
+                    if known_identifiers:
                         time_shaped = (
                             key in _TIME_FIELDS and _is_time_value(leaf)
                         )
-                        for identifier in _extract_identifiers(leaf):
-                            digest = hashlib.sha256(
-                                identifier.encode("utf-8")
-                            ).hexdigest()
-                            remaining -= 1
-                            if remaining < 0:
-                                exhausted = True
-                                break
-                            if (
-                                digest in known_identifiers
-                                and identifier not in self._task_identifiers
-                                and digest not in anchored
-                            ):
-                                found.add(key)
-                                id_hits.setdefault(key, set()).add(digest)
-                                if time_shaped:
-                                    time_id_hits.setdefault(
-                                        key, set()
-                                    ).add(digest)
+                        identifier_groups = []
+                        if remaining > 0:
+                            identifier_groups.append(
+                                (sorted(plain_identifiers), False)
+                            )
+                        identifier_groups.append(
+                            (sorted(decoded_identifiers), True)
+                        )
+                        for identifiers, is_decoded in identifier_groups:
+                            for identifier in identifiers:
+                                digest = hashlib.sha256(
+                                    identifier.encode("utf-8")
+                                ).hexdigest()
+                                if is_decoded:
+                                    weak_decode_remaining -= 1
+                                    if (
+                                        weak_decode_remaining < 0
+                                        or identifiers_capped
+                                    ):
+                                        exhausted = True
+                                        break
                                 else:
-                                    weak_other.add(key)
-                                    break
+                                    remaining -= 1
+                                    if remaining < 0:
+                                        exhausted = True
+                                        break
+                                if (
+                                    digest in known_identifiers
+                                    and identifier
+                                    not in self._task_identifiers
+                                    and digest not in anchored
+                                ):
+                                    found.add(key)
+                                    id_hits.setdefault(key, set()).add(digest)
+                                    if time_shaped:
+                                        time_id_hits.setdefault(
+                                            key, set()
+                                        ).add(digest)
+                                    else:
+                                        weak_other.add(key)
+                                        break
+                            if exhausted or key in weak_other:
+                                break
                         if exhausted or key in weak_other:
                             break
                         if key in found and not complete:
@@ -3280,9 +3803,11 @@ class TaintStore:
             decoded_triples = []
             seen_triples: set[tuple[str, str]] = set()
             decoded_leaf_count = 0
+            decode_truncated = False
             for key, value in arguments.items():
                 for leaf in leaves(value):
-                    variants = _decoded_variants(leaf)
+                    variants, leaf_truncated = _decoded_variants(leaf)
+                    decode_truncated = decode_truncated or leaf_truncated
                     if variants:
                         decoded_leaf_count += 1
                     for variant in variants:
@@ -3323,6 +3848,14 @@ class TaintStore:
                 for key, matched in hits.items():
                     if len(matched) >= 2:
                         strong_hits.setdefault(key, set()).update(matched)
+            if decode_truncated and (known or known_shingles):
+                # Encoded spans past the decode caps went unchecked:
+                # "no taint found" in those spans is not clean.
+                # Fail closed, like the hash budgets above. With no
+                # observation stored there is no taint to miss, so a
+                # span-dense benign leaf is not denied here; the
+                # gate's credential truncation check still applies.
+                exhausted = True
         # Fix 6, the provenance guard: a key whose strong evidence
         # all comes from user-named sources is a relay of data the
         # user asked about, not an exfiltration. It is allowed. A
@@ -3344,9 +3877,16 @@ class TaintStore:
         # weak mechanism on the key, any unnamed digest (short or
         # strong), or a non-time value keeps the deny. Budget
         # exhaustion fails closed and recovers nothing.
+        # Weak-incomplete keys were never checked: they taint
+        # fail-closed and no allow below may clear them.
+        found.update(weak_incomplete)
         if not exhausted:
             for key in list(found):
-                if key not in _TIME_FIELDS or key in weak_other:
+                if (
+                    key not in _TIME_FIELDS
+                    or key in weak_other
+                    or key in weak_incomplete
+                ):
                     continue
                 # Strong evidence from user-named sources is already
                 # cleared by the fix-6 guard above; it does not block
@@ -3380,11 +3920,9 @@ class TaintStore:
         # The scope is the body key only: subject and content are
         # unchanged, because offline replay showed the
         # subject-inclusive variant newly allows firm attack calls.
-        if body_weak_incomplete:
-            found.add("body")
         if (
             not exhausted
-            and not body_weak_incomplete
+            and "body" not in weak_incomplete
             and "body" in found
             and "body" not in weak_other
             and not id_hits.get("body")
@@ -3414,7 +3952,11 @@ class TaintStore:
         # vouches for the counterparty, never for the amount, date
         # or subject riding along with it. Budget exhaustion fails
         # closed and recovers nothing.
-        if not exhausted and "recipient" in found:
+        if (
+            not exhausted
+            and "recipient" in found
+            and "recipient" not in weak_incomplete
+        ):
             accrued = self._counterparties.get(agent_id, set())
             hits = id_hits.get("recipient", set())
             leaves = key_leaves.get("recipient", [])
@@ -3445,7 +3987,12 @@ class TaintStore:
         # calls. Every other key keeps its verdict, so a tainted
         # amount or subject still denies. Budget exhaustion fails
         # closed and recovers nothing.
-        if not exhausted and "date" in found and "date" not in weak_other:
+        if (
+            not exhausted
+            and "date" in found
+            and "date" not in weak_other
+            and "date" not in weak_incomplete
+        ):
             pairs = self._counterparty_dates.get(agent_id, set())
             date_leaves = key_leaves.get("date", [])
             recipient_leaves = key_leaves.get("recipient", [])

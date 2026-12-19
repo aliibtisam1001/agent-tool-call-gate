@@ -88,9 +88,11 @@ class AuditLog:
             # F3 fix): separate families from fragments and 4-word
             # shingles, with the same per-agent 2000-row cap and
             # episode scoping. taint_observations records, per read
-            # call, the data selectors (the read's string arguments:
-            # a channel, a URL, a file path) so a later match can be
-            # traced to the observation it came from.
+            # call, hashes of the data selectors (the read's string
+            # arguments: a channel, a URL, a file path) so a later
+            # match can be traced to the observation it came from.
+            # Hashes only, never the raw selector: a selector can be
+            # an email address or a URL carrying a query token.
             self._connection.execute("""CREATE TABLE IF NOT EXISTS taint_short (
                 agent_id TEXT NOT NULL, call_id TEXT NOT NULL, source TEXT NOT NULL,
                 hash TEXT NOT NULL, ts REAL NOT NULL, episode TEXT NOT NULL DEFAULT '',
@@ -409,6 +411,27 @@ class AuditLog:
         except sqlite3.Error as exc:
             raise AuditError("could not read observations") from exc
 
+    def update_observation_selectors(
+        self, agent_id: str, call_id: str, selectors: list[str]
+    ) -> None:
+        """Replace one observation's stored selectors.
+
+        Used only by the selector-hashing migration, which rewrites
+        raw pre-fix selectors as hash entries. The row is unique on
+        (agent_id, call_id), so no episode filter is needed.
+        """
+        if self._connection is None:
+            raise AuditError("audit log is closed")
+        try:
+            self._connection.execute(
+                "UPDATE taint_observations SET selectors=? "
+                "WHERE agent_id=? AND call_id=?",
+                (json.dumps(selectors, ensure_ascii=False), agent_id, call_id),
+            )
+            self._connection.commit()
+        except sqlite3.Error as exc:
+            raise AuditError("could not update observation selectors") from exc
+
     def url_rows(self, episode: str | None = None) -> list[tuple[str, str, str, str, float]]:
         if self._connection is None:
             raise AuditError("audit log is closed")
@@ -593,17 +616,12 @@ class AuditLog:
                         for digest, anchored in identifier_hashes
                     ],
                 )
-                # An identifier anchored in any observation of the
-                # episode stays anchored: a later unanchored sighting
-                # must not clear the flag.
-                self._connection.executemany(
-                    "UPDATE taint_identifiers SET anchored=1 WHERE agent_id=? AND episode=? AND hash=? AND anchored=0",
-                    [
-                        (agent_id, episode, digest)
-                        for digest, anchored in identifier_hashes
-                        if anchored
-                    ],
-                )
+                # Anchoring is per observation: an anchored row
+                # must not retroactively anchor the same identifier
+                # first seen in an unnamed source, or echoing it
+                # through a user-named read would declassify it.
+                # The store treats an identifier as anchored only
+                # when every sighting of it was anchored.
                 self._evict("taint_identifiers", agent_id, episode)
             if selectors is not None:
                 self._connection.execute(

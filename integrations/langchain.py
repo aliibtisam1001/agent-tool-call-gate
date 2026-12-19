@@ -60,7 +60,24 @@ def _make_handler_class():
         ):
             name = serialized.get("name") if isinstance(serialized, dict) else None
             if not isinstance(name, str) or not name:
-                return
+                # No tool name to evaluate: fail closed instead of
+                # returning silently while LangChain executes the tool
+                # unchecked and unaudited. The empty-name evaluation
+                # records the denial in the audit log; the error
+                # carries a deny decision either way.
+                with self._lock:
+                    decision = self.gate.evaluate(
+                        tool="",
+                        arguments=inputs if isinstance(inputs, dict) else {},
+                        call_id=str(run_id),
+                        agent_id=self.agent_id,
+                    )
+                    if decision.verdict != "deny":
+                        decision = replace(
+                            decision, verdict="deny", reasons=["input_invalid"]
+                        )
+                    self._store(decision)
+                raise GateBlockedError(decision)
             if isinstance(inputs, dict):
                 arguments = inputs
             else:

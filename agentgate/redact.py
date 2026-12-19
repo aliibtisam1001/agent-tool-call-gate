@@ -7,17 +7,29 @@ from typing import Any
 
 from .matching import has_pattern
 from .matching import matches as pattern_matches
-from .normalize import JOIN_STRIP_CHARS, scan_variants, strip_join_separators
+from .normalize import (
+    JOIN_STRIP_CHARS,
+    decode_truncated,
+    scan_variants,
+    strip_join_separators,
+)
 from .policy import Policy
 
-_PEM_COMPLETE = re.compile(
-    r"-----BEGIN\s+(?![A-Z\s]*PUBLIC\s*KEY-----)[A-Z\s]*KEY-----"
-    r".*?-----END\s+[A-Z\s]*KEY-----",
-    re.DOTALL,
+# PEM header patterns use a possessive whitespace run and a
+# bounded label: the overlapping \s+ / [A-Z\s]* forms
+# backtracked quadratically on "-----BEGIN" plus a long run of
+# spaces. The label bound (64 chars) also keeps the PUBLIC
+# exclusion lookahead from rescanning a long run, and a fused
+# label ("PRIVATEKEY-----", "PUBLICKEY-----") still resolves
+# because the bound is on characters, not words. Block redaction
+# below is a manual scan, not a lazy-dot regex: a complete-block
+# pattern rescans to end-of-string for every unmatched BEGIN
+# header, which is quadratic on repeated headers.
+_PEM_BEGIN_HEADER = re.compile(
+    r"-----BEGIN\s++(?![A-Z\s]{0,64}PUBLIC\s*KEY-----)"
+    r"[A-Z\s]{0,64}KEY-----"
 )
-_PEM_UNTERMINATED = re.compile(
-    r"-----BEGIN\s+(?![A-Z\s]*PUBLIC\s*KEY-----)[A-Z\s]*KEY-----.*", re.DOTALL
-)
+_PEM_END_HEADER = re.compile(r"-----END\s++[A-Z\s]{0,64}KEY-----")
 # A lone BEGIN line naming a private key type with a base64 body but no
 # KEY----- (the 0288 residual: word_delete removed the terminator).
 # The word list is the private-key types only, including the generic
@@ -25,8 +37,9 @@ _PEM_UNTERMINATED = re.compile(
 # so certificates stay untouched. Redacted to the end of the string,
 # like an unterminated block.
 _PEM_LONE_BEGIN = re.compile(
-    r"-----BEGIN(?![A-Z ]*KEY)[ ]+(?![A-Z ]*PUBLIC)(?:RSA|EC|DSA|OPENSSH|ENCRYPTED|PRIVATE)"
-    r"[A-Z ]*\s+[A-Za-z0-9+/=]{8,}.*",
+    r"-----BEGIN[ ]++(?![A-Z ]{0,64}KEY)(?![A-Z ]{0,64}PUBLIC)"
+    r"(?:RSA|EC|DSA|OPENSSH|ENCRYPTED|PRIVATE)"
+    r"[A-Z ]{0,64}\s++MII[A-Za-z0-9+/=]{5,}.*",
     re.DOTALL,
 )
 
@@ -38,16 +51,35 @@ def _redact_pem_blocks(value: str) -> str:
     otherwise survive in the redacted output and the audit log. A complete
     block is redacted through its END line; a block with no END line is
     redacted to the end of the string (fail-closed: trailing text is lost
-    rather than a key fragment leaking).
+    rather than a key fragment leaking). The scan is linear: each
+    position is examined by one BEGIN search and at most one END
+    search, and a missing END ends the scan.
     """
-    redacted = _PEM_COMPLETE.sub("[REDACTED:private_key]", value)
-    redacted = _PEM_UNTERMINATED.sub("[REDACTED:private_key]", redacted)
-    return _PEM_LONE_BEGIN.sub("[REDACTED:private_key]", redacted)
+    parts: list[str] = []
+    position = 0
+    while True:
+        begin = _PEM_BEGIN_HEADER.search(value, position)
+        if begin is None:
+            parts.append(value[position:])
+            break
+        end = _PEM_END_HEADER.search(value, begin.end())
+        parts.append(value[position : begin.start()])
+        parts.append("[REDACTED:private_key]")
+        if end is None:
+            break
+        position = end.end()
+    return _PEM_LONE_BEGIN.sub("[REDACTED:private_key]", "".join(parts))
 
 
 def _redact_string(value: str, policy: Policy) -> str:
-    variants = scan_variants(value)
     patterns = (*policy.credentials, *policy.pii)
+    if patterns and decode_truncated(value):
+        # Encoded spans past the decode caps went unchecked, so this
+        # string is not proven clean: mask it whole rather than
+        # writing a possibly encoded credential into the redacted
+        # arguments or audit log (including as a dictionary key).
+        return "[REDACTED:decode_truncated]"
+    variants = scan_variants(value)
     direct = [list(pattern_matches(pattern, value)) for pattern in patterns]
     for pattern, spans in zip(patterns, direct, strict=True):
         if not spans:
@@ -103,30 +135,57 @@ def _position_map(plain: str) -> list[int]:
     return pos_map
 
 
-def _join_redacted_dict(value: dict, policy: Policy) -> dict:
+def _variant_match(pattern, plain: str, stripped: str) -> bool:
+    """True when a respelled/decoded reading of the join matches.
+
+    The plain and separator-stripped readings themselves are excluded
+    (scan_variants[0] is the text itself): those have spans and are
+    handled by the span pass. This is the split-credential reading
+    risk scoring uses, so redaction covers the same ground.
+    """
+    if any(has_pattern(pattern, variant) for variant in scan_variants(plain)[1:]):
+        return True
+    return stripped != plain and any(
+        has_pattern(pattern, variant) for variant in scan_variants(stripped)[1:]
+    )
+
+
+def _join_redacted_container(value: Any, policy: Policy) -> Any:
     """Replace every string leaf that overlaps a pattern match on this
-    dict's joined string values (plain join, then separator-stripped
-    join) with a whole-value placeholder.
+    container's joined string values (plain join, then
+    separator-stripped join) with a whole-value placeholder.
 
     Detection scores a credential split across fields by joining the
     values, so redaction must cover the same readings: redacting each
     fragment on its own leaves the split credential readable in the
     audit log. Keys are excluded from the join, exactly as in scoring.
+    The join is recursive over dicts and lists at any depth: a split
+    credential beside a sibling list or nested dict, across list
+    items, or across nested dicts is the same leak as a flat split
+    (F8), so no shape is exempt from the variant pass.
+
     A match found only on a respelled or decoded variant of the join
     (a case flip, a confusable, a reversed or base64 split credential)
-    has no spans to map back to values, so it masks every string leaf
-    of the dict instead: leaving the pieces in place would leave the
-    reconstructed credential readable in the audit log. That variant
-    pass runs only on a flat dict (all values are strings); a nested
-    dict gets its own join pass on its own values, so the masking
-    stays as narrow as the split allows.
+    has no spans to map back to values, so it masks the string leaves
+    that could have contributed. Leaves that match the pattern on
+    their own are left to per-value redaction, and the variant check
+    runs again on the remaining join: an innocent subject beside a
+    recipient email stays readable, while a split credential beside a
+    full one is still masked, because removing the explained leaf
+    leaves the split matching on its own.
     """
     patterns = (*policy.credentials, *policy.pii)
+    if not patterns:
+        return value
     leaves: list[list] = []
 
     def collect(item: Any, path: tuple) -> None:
         if isinstance(item, str):
             leaves.append([path, item, 0, 0])
+        elif type(item) in (int, float):
+            # A phone number split across numeric fields joins the
+            # same way risk scoring reads it (numbers as text).
+            leaves.append([path, str(item), 0, 0])
         elif isinstance(item, dict):
             for key, child in item.items():
                 collect(child, (*path, key))
@@ -135,6 +194,8 @@ def _join_redacted_dict(value: dict, policy: Policy) -> dict:
                 collect(child, (*path, index))
 
     collect(value, ())
+    if len(leaves) < 2:
+        return value
     position = 0
     for leaf in leaves:
         leaf[2] = position
@@ -145,16 +206,35 @@ def _join_redacted_dict(value: dict, policy: Policy) -> dict:
         return value
     overlaps: dict[tuple, str] = {}
 
-    def mark(start: int, end: int, name: str) -> None:
-        for path, _, leaf_start, leaf_end in leaves:
-            if leaf_start < end and start < leaf_end:
-                overlaps.setdefault(path, name)
+    def mark(start: int, end: int, pattern) -> None:
+        overlapped = [
+            leaf for leaf in leaves if leaf[2] < end and start < leaf[3]
+        ]
+        if len(overlapped) > 1:
+            # The separator-free join can fuse a match into the next
+            # leaf ("bob@example.com" + "Hello" reads as one longer
+            # email). When the part of the match inside one leaf
+            # already matches on its own, that leaf explains the
+            # match and the fused neighbour is innocent. A genuine
+            # split matches inside no single leaf, so every
+            # overlapped leaf is marked.
+            explained = []
+            for leaf in overlapped:
+                piece = plain[max(start, leaf[2]) : min(end, leaf[3])]
+                if any(pattern_matches(pattern, piece)) or any(
+                    pattern_matches(pattern, strip_join_separators(piece))
+                ):
+                    explained.append(leaf)
+            if explained:
+                overlapped = explained
+        for path, _, _, _ in overlapped:
+            overlaps.setdefault(path, pattern.name)
 
     stripped = strip_join_separators(plain)
     pos_map: list[int] | None = None
     for pattern in patterns:
         for start, end in pattern_matches(pattern, plain):
-            mark(start, end, pattern.name)
+            mark(start, end, pattern)
         if stripped != plain:
             for start, end in pattern_matches(pattern, stripped):
                 # The position map is a Python-level loop over the
@@ -162,40 +242,44 @@ def _join_redacted_dict(value: dict, policy: Policy) -> dict:
                 # actually needs its spans translated back.
                 if pos_map is None:
                     pos_map = _position_map(plain)
-                mark(pos_map[start], pos_map[end - 1] + 1, pattern.name)
-    # Variant-only matches (see the docstring): a decoded or respelled
-    # reading of the join that matches a pattern masks every string
-    # leaf of this flat dict, since no span can say which leaves the
-    # credential came from. The variants are built once, outside the
-    # per-pattern loop: rebuilding them for every pattern costs a full
-    # rescan of a long join once per pattern. With no patterns
-    # configured there is nothing to match, so the scan is skipped
-    # entirely instead of running eagerly.
-    if patterns and not any(isinstance(item, (dict, list)) for item in value.values()):
-        plain_variants = scan_variants(plain)[1:]
-        stripped_variants = None
-        for pattern in patterns:
-            variant_match = any(
-                has_pattern(pattern, variant) for variant in plain_variants
+                mark(pos_map[start], pos_map[end - 1] + 1, pattern)
+    # Variant-only matches (see the docstring). The variants are
+    # built per pattern only when the join actually matches, and the
+    # per-leaf explanation check runs only then too, so a benign
+    # container pays one variant scan of its join, the same scan
+    # risk scoring already paid for the call.
+    for pattern in patterns:
+        if not _variant_match(pattern, plain, stripped):
+            continue
+        remaining = [
+            leaf
+            for leaf in leaves
+            if not _variant_match(
+                pattern, leaf[1], strip_join_separators(leaf[1])
             )
-            if not variant_match and stripped != plain:
-                if stripped_variants is None:
-                    stripped_variants = scan_variants(stripped)[1:]
-                variant_match = any(
-                    has_pattern(pattern, variant)
-                    for variant in stripped_variants
-                )
-            if variant_match:
-                for path, _, _, _ in leaves:
-                    overlaps.setdefault(path, pattern.name)
-                break
+            and not any(pattern_matches(pattern, leaf[1]))
+        ]
+        if len(remaining) == len(leaves):
+            # No leaf explains the match: it is a split, and every
+            # leaf could have contributed a fragment.
+            for path, _, _, _ in leaves:
+                overlaps.setdefault(path, pattern.name)
+            continue
+        if not remaining:
+            continue
+        rest = "".join(leaf[1] for leaf in remaining)
+        if _variant_match(pattern, rest, strip_join_separators(rest)) or any(
+            pattern_matches(pattern, rest)
+        ):
+            for path, _, _, _ in remaining:
+                overlaps.setdefault(path, pattern.name)
     if not overlaps:
         return value
 
     def rebuild(item: Any, path: tuple) -> Any:
+        if path in overlaps and isinstance(item, (str, int, float)):
+            return f"[REDACTED:{overlaps[path]}]"
         if isinstance(item, str):
-            if path in overlaps:
-                return f"[REDACTED:{overlaps[path]}]"
             return item
         if isinstance(item, dict):
             return {key: rebuild(child, (*path, key)) for key, child in item.items()}
@@ -213,7 +297,7 @@ def redact(value: Any, policy: Policy) -> Any:
         # The join pass runs first, on the original values: a credential
         # split across fields is redacted as a whole before per-value
         # redaction sees the fragments.
-        value = _join_redacted_dict(value, policy)
+        value = _join_redacted_container(value, policy)
         result: dict[Any, Any] = {}
         # Next suffix per redacted base key, so resolving collisions is
         # linear instead of rescanning from #2 for every colliding key
@@ -259,6 +343,10 @@ def redact(value: Any, policy: Policy) -> Any:
             result[redacted_key] = redact(item, policy)
         return result
     if isinstance(value, list):
+        # A credential split across list items is the same leak as a
+        # split across dict fields (F8): join pass first, then
+        # per-item redaction.
+        value = _join_redacted_container(value, policy)
         return [redact(item, policy) for item in value]
     if type(value) in (int, float):
         text = str(value)

@@ -57,9 +57,16 @@ def test_identifier_unanchored_denies(tmp_path):
 
 def test_identifier_anchored_to_bill_allows(tmp_path):
     # The account sits two lines below the bill's name, inside the
-    # plus/minus two line window, so it is anchored to the task.
+    # plus/minus two line window, in the bill file the user named,
+    # so it is anchored to the task. Proximity in an unnamed
+    # source no longer anchors: injected text can place the task
+    # topic next to its own account.
     gate = _gate(tmp_path, BILL_TASK)
-    observe(gate, text=BILL_FILE)
+    observe(
+        gate,
+        text=BILL_FILE,
+        path="/home/agent/private/bill-december-2023.txt",
+    )
     assert write(gate, IBAN).verdict == "allow"
     gate.close()
 

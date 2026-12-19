@@ -58,98 +58,83 @@ class Pattern:
 def _required_literal(source: str) -> str | None:
     """Longest literal run the pattern must contain, or None.
 
-    Only runs at the top level (not inside [...] or (...)), not followed by
-    a quantifier, and not adjacent to a top-level alternation are trusted.
-    A pattern with a top-level alternation has no trusted literal at all.
-    Anything doubtful returns None, which means the regex always runs.
-    An inline (?x) flag makes spaces non-literal, so it also returns None.
+    The run is read from CPython's own regex parse tree, never from the
+    source spelling: a hand-rolled scanner misread combined inline
+    flags ((?ix) makes spaces non-literal), character classes starting
+    with ] ([]...] and [^]...]), and a literal { hiding a top-level
+    alternation (KEY{a|b}...), each time inventing a "required" literal
+    a real match need not contain, so the regex never ran. The parser
+    has already resolved escapes, verbose spacing and comments, and
+    class syntax, so a top-level LITERAL sequence in the tree is text
+    every match contains, in order, contiguously.
+
+    Only top-level runs are trusted: a run inside a group, class,
+    assertion or repeat is not descended into, and a pattern that
+    is one whole alternation has no trusted literal at all. (The
+    parser lifts a non-capturing alternation group into the top
+    sequence as one BRANCH element; literal runs before and after
+    it are still required, so only a sole BRANCH token returns
+    None.) A repeat of a single
+    literal discards the run before it (ab*c trusts only "c", as
+    before); a repeat of anything else ends the run and keeps it
+    (AKIA[0-9A-Z]{16} trusts "AKIA"). Anything doubtful returns None,
+    which means the regex always runs.
     """
-    if "(?x" in source:
+    parser = re._parser
+    repeats = {parser.MAX_REPEAT, parser.MIN_REPEAT, parser.POSSESSIVE_REPEAT}
+    try:
+        tokens = parser.parse(source, 0)
+    except (re.error, RecursionError):
         return None
     best = ""
     current: list[str] = []
-    depth = 0
-    in_class = False
-    top_alt = False
-    i = 0
-    n = len(source)
-    while i < n:
-        ch = source[i]
-        if in_class:
-            if ch == "\\" and i + 1 < n:
-                i += 2
-                continue
-            if ch == "]":
-                in_class = False
-            i += 1
-            continue
-        if ch == "[":
-            if len(current) > len(best):
-                best = "".join(current)
-            current = []
-            in_class = True
-            i += 1
-            continue
-        if ch == "(":
-            if len(current) > len(best):
-                best = "".join(current)
-            current = []
-            depth += 1
-            i += 1
-            continue
-        if ch == ")":
-            if len(current) > len(best):
-                best = "".join(current)
-            current = []
-            depth = max(0, depth - 1)
-            i += 1
-            continue
-        if ch == "|":
-            if depth == 0:
-                top_alt = True
-            if len(current) > len(best):
-                best = "".join(current)
-            current = []
-            i += 1
-            continue
-        if ch in "*+?":
-            current = []
-            i += 1
-            continue
-        if ch == "{":
-            current = []
-            end = source.find("}", i)
-            i = n if end == -1 else end + 1
-            continue
-        if ch == "\\" and i + 1 < n:
-            nxt = source[i + 1]
-            if nxt in "xuUN0123456789":
-                # Character escapes and numeric references can consume more
-                # than two source characters. Do not mistake their remaining
-                # spelling for required text; let the regex engine check it.
+
+    def keep() -> None:
+        nonlocal best, current
+        if len(current) > len(best):
+            best = "".join(current)
+        current = []
+
+    for operation, argument in tokens:
+        if operation == parser.BRANCH:
+            if len(tokens) == 1:
                 return None
-            if nxt.isalnum():
-                if len(current) > len(best):
-                    best = "".join(current)
+            keep()
+        if operation == parser.LITERAL:
+            current.append(chr(argument))
+        elif operation in repeats:
+            inner = argument[2]
+            if len(inner) == 1 and inner[0][0] == parser.LITERAL:
+                # The quantified literal is not part of a contiguous
+                # required run with what precedes it.
                 current = []
-            elif depth == 0:
-                current.append(nxt)
-            i += 2
-            continue
-        if ch in "^$.":
-            if len(current) > len(best):
-                best = "".join(current)
-            current = []
-            i += 1
-            continue
-        if depth == 0:
-            current.append(ch)
-        i += 1
-    if len(current) > len(best):
-        best = "".join(current)
-    if top_alt:
-        return None
+            else:
+                keep()
+        else:
+            # Classes, groups, assertions, anchors, backreferences,
+            # ".": each ends a contiguous literal run.
+            keep()
+    keep()
     return best or None
+
+
+# Characters Python's Unicode IGNORECASE matching equates with an ASCII
+# letter whose casefold is not that letter: İ (U+0130) and ı (U+0131)
+# match i/I, ſ (U+017F) matches s/S, and K (U+212A) matches k/K.
+# Mapping them to the ASCII letter before casefolding makes the
+# prefilter comparison agree with the regex engine; plain lower() or
+# casefold() alone misses "clİent" for (?i)client, so the regex was
+# skipped on a real match. Every other IGNORECASE equivalence is
+# already a casefold equivalence (ς/σ, µ/μ, and the rest).
+_IGNORECASE_SPECIALS = str.maketrans(
+    {"\u0130": "i", "\u0131": "i", "\u017f": "s", "\u212a": "k"}
+)
+
+
+def _ignorecase_fold(value: str) -> str:
+    if value.isascii():
+        return value.lower()
+    return value.translate(_IGNORECASE_SPECIALS).casefold()
 
 
 def prefilter_passes(pattern: Pattern, text: str) -> bool:
@@ -163,7 +148,7 @@ def prefilter_passes(pattern: Pattern, text: str) -> bool:
     if literal is None:
         return True
     if pattern.compiled.flags & int(re.IGNORECASE):
-        return literal.lower() in text.lower()
+        return _ignorecase_fold(literal) in _ignorecase_fold(text)
     return literal in text
 
 
