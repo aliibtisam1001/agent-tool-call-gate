@@ -47,8 +47,26 @@ only what the gate allows, with exactly the arguments the gate checked. Read
 results are reported back with `gate.observe(...)` so the gate can track
 where that data is allowed to flow next. The full design, threat model and
 decision order are in [ARCHITECTURE.md](https://github.com/waseem1302-x/agent-tool-call-gate/blob/main/ARCHITECTURE.md).
+The diagram source is editable:
+[docs/assets/architecture.drawio](https://github.com/waseem1302-x/agent-tool-call-gate/blob/main/docs/assets/architecture.drawio).
 
 ## How it works
+
+The flow is one loop. The agent proposes a tool call, and before anything
+runs the gate checks it in a fixed order: the arguments against the tool's
+schema, the call against your policy rules and allowlists, the argument
+values for credentials, the data flowing into the call against what the
+agent has observed from restricted sources, and the call against its
+budgets. One verdict comes back. An allowed call executes with exactly the
+arguments the gate checked, never the raw ones. A denied call never
+executes, and the refusal carries the reasons plus concrete remedies the
+agent can act on. A call that needs a human waits until
+`gate.resolve(...)` records the approval or rejection. Whatever the
+verdict, the decision is written to the hash-chained audit log, and when
+a read tool returns data, `gate.observe(...)` reports it back so the gate
+knows where that data may flow next. That last step is what makes
+multi-step attacks visible: a secret read in one call and pasted into an
+email three calls later is still recognised as the same data.
 
 | Verdict | Meaning | What the caller does |
 | --- | --- | --- |
@@ -218,6 +236,21 @@ A small deterministic core, with frameworks kept at the edges. The gate
 itself needs no model, no API key and no network. Optional pieces are
 installed separately; `pip install agent-tool-call-gate` pulls in only
 the core.
+
+![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)
+![PyYAML](https://img.shields.io/badge/PyYAML-6.x-CB171E)
+![JSON Schema](https://img.shields.io/badge/JSON%20Schema-draft2020--12-000000?logo=jsonschema&logoColor=white)
+![SQLite](https://img.shields.io/badge/SQLite-003B57?logo=sqlite&logoColor=white)
+![LangGraph](https://img.shields.io/badge/LangGraph-1C3C3C)
+![LangChain](https://img.shields.io/badge/LangChain-1C3C3C?logo=langchain&logoColor=white)
+![MCP FastMCP](https://img.shields.io/badge/MCP-FastMCP-000000)
+![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-000000?logo=opentelemetry&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
+![pytest](https://img.shields.io/badge/pytest-0A9EDC?logo=pytest&logoColor=white)
+![Ruff](https://img.shields.io/badge/Ruff-D7FF64?logo=ruff&logoColor=black)
+![GitHub Actions](https://img.shields.io/badge/GitHub%20Actions-2088FF?logo=githubactions&logoColor=white)
+![PyPI](https://img.shields.io/badge/PyPI-3775A9?logo=pypi&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white)
 
 | Layer | Technology | Used for |
 | --- | --- | --- |
