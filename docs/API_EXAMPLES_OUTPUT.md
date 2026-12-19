@@ -16,7 +16,7 @@ tools: 11
 ```text
 read_file: allow [] 0
 send_email: deny ['credential:aws_access_key:arguments.body'] 100
-redacted: {'to': '[REDACTED:email]', 'subject': '[REDACTED:email]', 'body': '[REDACTED:aws_access_key]'}
+redacted: {'to': '[REDACTED:email]', 'subject': 'contents', 'body': '[REDACTED:aws_access_key]'}
 ```
 
 ## Example 3
@@ -55,7 +55,7 @@ risk_score: 0
 redacted_arguments: {'path': '/tmp/notes.txt'}
 checked_arguments: {'path': '/tmp/notes.txt'}
 budget_snapshot: {'calls_used': 0, 'cost_used': 0}
-policy_hash: d0de5d68c1504f8e9a15e7720ad05af389b0abbb835087cad81ec15a167e83a9
+policy_hash: 1fef15d7b67d242cc81a734172f5fd4e865c490dfa48fb22def7cd7dfaddc215
 ```
 
 ## Example 8
@@ -66,7 +66,7 @@ default action: ask
 ask threshold: 60
 max calls: 100
 tools: ['delete_all_files', 'delete_file', 'drop_table', 'list_tables', 'query_db', 'read_file', 'run_shell', 'send_email', 'update_row', 'upload_file', 'write_file']
-policy hash: d0de5d68c1504f8e9a15e7720ad05af389b0abbb835087cad81ec15a167e83a9
+policy hash: 1fef15d7b67d242cc81a734172f5fd4e865c490dfa48fb22def7cd7dfaddc215
 ```
 
 ## Example 9

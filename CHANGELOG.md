@@ -4,6 +4,27 @@ All notable changes to agent-tool-call-gate. Every number below is measured
 in this repository, not estimated. See `docs/BENCHMARK_RESULTS.md` and
 `docs/FUZZ_RESULTS.md` for the full records.
 
+## 0.3.2 - 2026-12-19
+
+### Security
+
+- Hardened the gate against a set of bypass and denial-of-service
+  weaknesses found in an internal security audit: SQL classification
+  and restricted-table detection now fail closed on normalization and
+  dialect ambiguities, encoded-credential detection no longer fails
+  open when decode budgets saturate, credential-pattern prefiltering
+  is correct for a wider set of valid regex constructs, the LangChain
+  callback fails closed on a missing tool name, path traversal checks
+  cover all path-like arguments, split credentials are redacted in
+  nested arguments, read selectors are stored only as hashes,
+  declared write tools participate in cross-chunk taint tracking,
+  provenance allowances can no longer be self-authorised by observed
+  content, weak-evidence taint checks use the same normalization as
+  observation ingestion, several quadratic scanning paths are now
+  linear, and the reference MCP server bounds query time, rows, and
+  result size. Benchmark unchanged: 0 of 58 attacks leaked, 0 of 34
+  benign calls denied.
+
 ## 0.3.1 - 2026-12-18
 
 ### Fixed

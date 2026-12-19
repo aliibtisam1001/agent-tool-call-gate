@@ -22,10 +22,14 @@ from .matching import has_pattern
 from .metrics import Metrics
 from .models import Decision, ToolCall
 from .normalize import (
+    decode_readings,
+    decode_truncated,
+    fold_confusables,
     is_opaque,
     normalize_path,
     normalize_text,
     normalize_tool_name,
+    percent_decode,
     scan_variants,
 )
 from .policy import Policy, _thaw
@@ -36,7 +40,9 @@ from .taint import (
     TaintStore,
     _extract_identifiers,
     _extract_urls,
+    _is_payload_key,
     _value_leaves,
+    _weak_readings,
     agent_key,
     restricted_path,
 )
@@ -465,6 +471,14 @@ def _remedies(verdict: str, reasons: list[str], rule: Any, policy: Policy) -> li
                 "large. Reduce the amount of content, or stop and "
                 "ask the user. Do not retry unchanged."
             )
+        elif head == "decode":
+            field = reason.rsplit(".", 1)[-1] if "." in reason else "field"
+            remedies.append(
+                f"The encoded-content check could not finish on '{field}': "
+                "it carries more encoded-looking values than can be "
+                "checked. Reduce the amount of encoded content, or stop "
+                "and ask the user. Do not retry unchanged."
+            )
         elif head == "schema":
             keyword = parts[1] if len(parts) > 1 else "invalid"
             field = parts[2] if len(parts) > 2 else "arguments"
@@ -721,6 +735,50 @@ def _credential_match(
     return None
 
 
+def _decode_truncated_path(value: Any, schema: dict) -> str | None:
+    """Reason path of the first leaf whose decode checking truncated.
+
+    Encoded candidate spans past the decode caps went unchecked, so
+    "no credential found" in that leaf is not "clean": the caller
+    fails closed, like the taint hash budget. Leaves and keys are
+    checked, mirroring _credential_match, including the label=value
+    join a labeled credential pattern is checked against: a join
+    whose decode truncated could hide exactly the labeled value the
+    leaf check cannot see. Only schema-declared keys are copied
+    into the path.
+    """
+
+    def walk(item: Any, path: list[str], node: Any):
+        if isinstance(item, str):
+            if decode_truncated(item):
+                return ".".join(path)
+        elif isinstance(item, dict):
+            props = node.get("properties", {}) if isinstance(node, Mapping) else {}
+            for key, child in item.items():
+                if isinstance(key, str) and decode_truncated(key):
+                    return ".".join(path)
+                known = key in props and isinstance(props[key], Mapping)
+                part = _safe_component(key) if known else "field"
+                found = walk(child, [*path, part], props[key] if known else {})
+                if found:
+                    return found
+                if (
+                    isinstance(key, str)
+                    and isinstance(child, str)
+                    and decode_truncated(key + "=" + child)
+                ):
+                    return ".".join(path)
+        elif isinstance(item, list):
+            child_schema = node.get("items", {}) if isinstance(node, Mapping) else {}
+            for index, child in enumerate(item):
+                found = walk(child, [*path, str(index)], child_schema)
+                if found:
+                    return found
+        return None
+
+    return walk(value, ["arguments"], schema)
+
+
 def _allowlist_violation(arguments: dict, allowlist: dict) -> str | None:
     for path, permitted in allowlist.items():
         value = arguments
@@ -742,13 +800,93 @@ def _allowlist_violation(arguments: dict, allowlist: dict) -> str | None:
     return None
 
 
+# Argument keys that carry a filesystem path or a file destination,
+# at any nesting depth. The traversal/NUL check runs on every one of
+# them, not only a top-level "path": a read_file taking file_path, an
+# upload taking destination, or a nested options.file_path must not
+# walk out of an allowed directory unchecked (F7). Payload keys
+# (content, body, message) are not in the set, so "../" in prose is
+# not a traversal. A key ending in _path is a path by name.
+_PATH_KEYS = frozenset(
+    {
+        "path",
+        "file_path",
+        "filepath",
+        "filename",
+        "file_name",
+        "destination",
+        "directory",
+        "dir_path",
+        "folder",
+    }
+)
+
+
+def _is_path_key(key: Any) -> bool:
+    return isinstance(key, str) and (
+        key.lower() in _PATH_KEYS or key.lower().endswith("_path")
+    )
+
+
+def _path_reason(arguments: dict) -> str | None:
+    """path:traversal / path:invalid for any path argument, nested
+    included, on the normalised spelling (percent-decoded, NFKC).
+    Backslash is not a separator here: "..\\file" is one POSIX
+    filename, and the existing path semantics allow it. Traversal
+    outranks NUL, as the original top-level check ordered them."""
+
+    found: set[str] = set()
+
+    def walk(value: Any) -> None:
+        if isinstance(value, dict):
+            for key, child in value.items():
+                if _is_path_key(key) and isinstance(child, str):
+                    normalized = normalize_path(child)
+                    if ".." in normalized.split("/"):
+                        found.add("path:traversal")
+                    if "\x00" in normalized:
+                        found.add("path:invalid")
+                walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                walk(child)
+
+    walk(arguments)
+    if "path:traversal" in found:
+        return "path:traversal"
+    return "path:invalid" if found else None
+
+
+def _payload_keys(rule: Any, arguments: dict) -> frozenset[str]:
+    """Payload keys of a write call, for joined/junction checks.
+
+    With a strict schema (declared properties, no additional
+    properties) the payload is the declared non-destination keys:
+    message, text, description and the like, not only the four
+    built-in names (F10), and an undeclared key cannot exist to
+    spend the joined budget. With an open schema any argument could
+    carry the payload, so every non-destination key counts.
+    """
+    schema = rule.args_schema if rule is not None else {}
+    properties = schema.get("properties") if isinstance(schema, Mapping) else None
+    if (
+        isinstance(properties, Mapping)
+        and properties
+        and schema.get("additionalProperties") is False
+    ):
+        return frozenset(key for key in properties if _is_payload_key(key))
+    return frozenset(key for key in arguments if _is_payload_key(key))
+
+
 def _read_selectors(arguments: dict) -> tuple[str, ...]:
     """Data selectors of a read call: its string arguments.
 
     A channel name, a URL, a file path: the values that say which
     data the agent asked for. Kept short and few (eight selectors,
     256 characters each) so a long argument cannot bloat the audit
-    row; a selector is a name, not content.
+    row; a selector is a name, not content. Raw here, in memory
+    only: the taint store hashes selectors before persisting them,
+    so no raw selector reaches the audit database (F9).
     """
     selectors: list[str] = []
     for value in arguments.values():
@@ -794,6 +932,11 @@ class _Pending:
     risk_score: int
     cost: int
     observation: _Read | None = None
+    # For a pending write: (flow agent, raw tool, checked arguments)
+    # so an approved ask feeds the cross-chunk buffer exactly like
+    # an allowed write does (F10). A copy, so a caller mutating its
+    # arguments after the ask cannot change what gets buffered.
+    outbound: tuple[str, str, dict] | None = None
 
 
 def _nested_clean(arguments: dict) -> bool:
@@ -858,6 +1001,7 @@ class Gate:
             episode=episode_id or "",
             user_task=user_task,
             counterparty_tools=frozenset(self.policy.counterparty_history_tools),
+            write_tools=frozenset(self.policy.write_tools),
         )
         self._user_task = user_task
         # Denied patterns (fix 8, Section 6): (agent, tool,
@@ -871,7 +1015,9 @@ class Gate:
         # pairs: a single pair is usually just the destination (a
         # file path), and matching on the destination alone would
         # deny every later write to that path, clean or not.
-        self._denied_patterns: list[tuple[str, str, frozenset]] = []
+        self._denied_patterns: list[
+            tuple[str, str, frozenset, frozenset, str | None]
+        ] = []
         # Episode scope for the taint store (Section 7): a gate with
         # an episode_id only sees that episode's fingerprints. The
         # AgentDojo adapter passes one per episode; without one the
@@ -992,27 +1138,68 @@ class Gate:
         With no declaration for the tool every tainted key denies,
         exactly as before. With a declaration, taint on an unbound
         argument alone does not deny, unless that argument carries
-        identifier or URL material: an unbound descriptive field
-        must not become a carrier for an account number, an email
-        address or a link out. Credential material is denied
-        earlier, on every argument, bound or not. The caller keeps
-        the raw tainted keys for audit masking.
+        identifier or URL material, or stops looking like a short
+        descriptive value: an unbound field (the calendar
+        location) must not become a carrier for an account
+        number, an email address, a link out, or a paragraph of
+        restricted prose. The identifier/URL check runs on the
+        normalised, confusable-folded, percent-decoded reading,
+        so a zero-width character inside an email or URL does not
+        hide it, and a bare domain counts as a link. Credential
+        material is denied earlier, on every argument, bound or
+        not. The caller keeps the raw tainted keys for audit
+        masking.
         """
         bound = self.policy.bound_parameters.get(tool)
         if bound is None:
             return list(tainted_keys)
         bound_set = frozenset(bound)
+        # A bare domain counts as a link when it carries a path,
+        # or ends in a recognisable TLD; "St.John Hall" is an
+        # abbreviation, not a domain. A bare IPv4 host counts too.
+        bare_domain = re.compile(
+            r"\b(?:[a-z0-9-]+\.)+[a-z]{2,}/[^\s]*"
+            r"|\b(?:[a-z0-9-]+\.)+(?:com|net|org|io|co|info|biz|me|dev|app"
+            r"|xyz|online|site|example|test|invalid|local|internal)\b"
+            r"|\b(?:\d{1,3}\.){3}\d{1,3}(?:/[^\s]*)?",
+            re.IGNORECASE,
+        )
+        format_chars = re.compile(
+            "[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]"
+        )
         kept = []
         for key in tainted_keys:
             if key in bound_set:
                 kept.append(key)
                 continue
             leaves = list(_value_leaves(arguments.get(key)))
-            if any(
-                _extract_identifiers(leaf) or _extract_urls(leaf)
-                for leaf in leaves
-            ):
-                kept.append(key)
+            for leaf in leaves:
+                # Normalise before percent-decoding, so a
+                # zero-width character or fullwidth percent sign
+                # inside an escape cannot break the decode, then
+                # normalise and fold again on the decoded text.
+                # Identifier/URL material is also extracted from
+                # folded plain + decoded weak readings (F13).
+                reading = fold_confusables(
+                    normalize_text(
+                        percent_decode(normalize_text(leaf))
+                    )
+                )
+                reading = format_chars.sub("", reading)
+                if (
+                    len(leaf) > 96
+                    or len(reading.split()) > 10
+                    or _extract_identifiers(reading)
+                    or _extract_urls(reading)
+                    or bare_domain.search(reading)
+                    or any(
+                        _extract_identifiers(r) or _extract_urls(r)
+                        for readings in _weak_readings(leaf)[:2]
+                        for r in readings
+                    )
+                ):
+                    kept.append(key)
+                    break
         return kept
 
     def _read_source(self, tool: str, arguments: dict) -> str:
@@ -1037,7 +1224,12 @@ class Gate:
             if restricted_path(path, self.policy.restricted_prefixes):
                 return sanitise("read_file:" + path, self.policy, max_length=8192)
         elif tool == "query_db" and self.policy.restricted_tables:
-            tables = read_tables(normalize_text(arguments.get("sql", "")))
+            # Pass the raw SQL: read_tables checks both the raw and
+            # NFKC-normalized readings. Normalizing here first would
+            # hide the executed form (fullwidth aliases that SQLite
+            # executes become comment/literal syntax after NFKC).
+            sql = arguments.get("sql", "")
+            tables = read_tables(sql) if isinstance(sql, str) else None
             restricted = {
                 normalize_text(table).casefold()
                 for table in self.policy.restricted_tables
@@ -1105,7 +1297,9 @@ class Gate:
             identifier_hashes,
             url_hashes,
             fragment_lengths,
-        ) = self._taint.correction_hashes(observation.source, corrected_text)
+        ) = self._taint.correction_hashes(
+            observation.source, corrected_text, selectors=observation.selectors
+        )
         self.audit.correct_taint(
             agent_id=observation.agent,
             audit_agent=observation.audit_agent,
@@ -1377,6 +1571,24 @@ class Gate:
         bound_keys: list[str] = []
         taint_exhausted = False
         taint_checked = False
+        # Decode truncation is computed for every valid call, whatever
+        # the verdict, so an unchecked encoded value is masked out of
+        # the redacted arguments and audit log even on an earlier
+        # denial. It only denies when credential patterns are
+        # configured: unchecked encoded content could be a credential
+        # the scan never saw, and "not found" is not "clean".
+        decode_path = (
+            _decode_truncated_path(
+                call.arguments, rule.args_schema if rule else {}
+            )
+            if valid and (self.policy.credentials or self.policy.pii)
+            else None
+        )
+        decode_reason = (
+            f"decode:truncated:{decode_path}"
+            if decode_path and self.policy.credentials
+            else None
+        )
         extra_reason = None
         if not valid:
             verdict, reason = "deny", "input_invalid"
@@ -1397,24 +1609,33 @@ class Gate:
                 verdict, reason = "deny", _schema_reason(error)
             else:
                 checked = dict(arguments)
-                path = checked.get("path")
-                if isinstance(path, str):
-                    path = normalize_path(path)
-                    checked["path"] = path
-                path_reason = (
-                    "path:traversal"
-                    if isinstance(path, str) and ".." in path.split("/")
-                    else "path:invalid"
-                    if isinstance(path, str) and "\x00" in path
-                    else None
-                )
+                # Normalise every top-level path argument, not only
+                # "path", so the checked spelling the executor runs
+                # is the spelling that was checked (F7).
+                for key, value in list(checked.items()):
+                    if _is_path_key(key) and isinstance(value, str):
+                        checked[key] = normalize_path(value)
+                path_reason = _path_reason(checked)
                 violation = (
                     _allowlist_violation(checked, rule.allowlist)
                     if not path_reason
                     else None
                 )
+                # F12 defense in depth: checked differs from arguments
+                # by the normalized path, so scan that path too; a
+                # credential reconstructed only by normalize_path must
+                # still deny.
                 credential = (
                     _credential_match(arguments, self.policy, rule.args_schema)
+                    or (
+                        _credential_match(
+                            {"path": checked["path"]},
+                            self.policy,
+                            rule.args_schema,
+                        )
+                        if checked.get("path") != arguments.get("path")
+                        else None
+                    )
                     if not path_reason and violation is None
                     else None
                 )
@@ -1423,11 +1644,14 @@ class Gate:
                     not path_reason
                     and violation is None
                     and credential is None
+                    and decode_reason is None
                     and call.tool == "query_db"
                 ):
                     sql = checked.get("sql")
+                    # Raw SQL, not normalized: classify_sql checks
+                    # both readings; the raw form is what executes.
                     sql_reason = (
-                        classify_sql(normalize_text(sql))
+                        classify_sql(sql)
                         if isinstance(sql, str)
                         else "sql:not_select"
                     )
@@ -1436,6 +1660,7 @@ class Gate:
                     if not path_reason
                     and violation is None
                     and credential is None
+                    and decode_reason is None
                     and not sql_reason
                     else None
                 )
@@ -1444,6 +1669,7 @@ class Gate:
                     if not path_reason
                     and violation is None
                     and credential is None
+                    and decode_reason is None
                     and not sql_reason
                     and not budget_reason
                     and call.tool in self._read_tools
@@ -1464,6 +1690,17 @@ class Gate:
                         "deny",
                         f"credential:{credential[0]}:{credential[1]}",
                     )
+                elif decode_reason:
+                    # Fail closed like the taint hash budget: encoded
+                    # spans past the decode caps went unchecked, so
+                    # no credential found is not clean. Taint never
+                    # escalates an email ask to a deny, and neither
+                    # does an unfinished check; the human sees why.
+                    if call.tool == "send_email":
+                        verdict, reason = "ask", "ask_rule:send_email"
+                        extra_reason = decode_reason
+                    else:
+                        verdict, reason = "deny", decode_reason
                 elif sql_reason:
                     verdict, reason = "deny", sql_reason
                 elif budget_reason:
@@ -1473,7 +1710,9 @@ class Gate:
                 else:
                     if call.tool in self._write_tools:
                         tainted_keys, taint_exhausted = self._taint.matches(
-                            flow_agent, checked
+                            flow_agent,
+                            checked,
+                            payload_keys=_payload_keys(rule, checked),
                         )
                         bound_keys = self._bound_tainted_keys(
                             call.tool, checked, tainted_keys
@@ -1484,7 +1723,9 @@ class Gate:
                         or (
                             call.tool == "write_file"
                             and not restricted_path(
-                                checked.get("path", ""), self.policy.restricted_prefixes
+                                checked.get("path")
+                                or checked.get("file_path", ""),
+                                self.policy.restricted_prefixes,
                             )
                         )
                         or (
@@ -1573,11 +1814,19 @@ class Gate:
         # Earlier denials retain their original reason, but must not copy a
         # known observation into the audit log via an argument value.
         if valid and not taint_checked and call.tool in self._write_tools:
-            tainted_keys, taint_exhausted = self._taint.matches(flow_agent, checked)
-        if taint_exhausted:
-            # The check is incomplete: unchecked leaves could hold taint,
-            # so no top-level value is proven clean. Mask them all.
-            masked = {key: "[REDACTED:tainted_content]" for key in call.arguments}
+            tainted_keys, taint_exhausted = self._taint.matches(
+                flow_agent, checked, payload_keys=_payload_keys(rule, checked)
+            )
+        if taint_exhausted or decode_path:
+            # The check is incomplete: unchecked leaves could hold
+            # taint or an encoded credential, so no top-level value
+            # is proven clean. Mask them all.
+            placeholder = (
+                "[REDACTED:tainted_content]"
+                if taint_exhausted
+                else "[REDACTED:decode_truncated]"
+            )
+            masked = {key: placeholder for key in call.arguments}
         elif tainted_keys:
             masked = dict(call.arguments)
             for key in tainted_keys:
@@ -1607,22 +1856,63 @@ class Gate:
                     if key not in tainted_keys
                 )
                 if len(pattern) >= 2:
-                    self._denied_patterns.append((flow_agent, safe_tool, pattern))
-            elif verdict == "allow" and not self._taint.recipient_accrued(
-                flow_agent, checked
-            ):
+                    self._denied_patterns.append(
+                        (
+                            flow_agent,
+                            safe_tool,
+                            pattern,
+                            frozenset(tainted_keys),
+                            _canonical_arg(checked["recipient"])
+                            if "recipient" in checked
+                            else None,
+                        )
+                    )
+            elif verdict == "allow":
                 # A retry whose recipient has since accrued as a
                 # known counterparty is the recovery path, not a
-                # rephrased attack: forwarding does not block it.
-                # The call already passed every other check, so a
-                # tainted subject or amount still denies above.
+                # rephrased attack, but only when the prior denial
+                # tainted the recipient alone: accrual vouches for
+                # the recipient, never for a tainted subject or
+                # amount riding along in the denied call. The call
+                # already passed every other check, so a tainted
+                # subject or amount still denies above.
+                accrued = self._taint.recipient_accrued(flow_agent, checked)
+                pair_accrued = self._taint.recipient_date_accrued(
+                    flow_agent, checked
+                )
                 current = frozenset(
                     (key, _canonical_arg(value))
                     for key, value in checked.items()
                 )
+                current_recipient = (
+                    _canonical_arg(checked["recipient"])
+                    if "recipient" in checked
+                    else None
+                )
+
+                def recovered(tainted, denied_recipient):
+                    # Accrual recovers only the same recipient the
+                    # denial tainted, and only the keys accrual
+                    # vouches for: the recipient alone, or the
+                    # recipient plus a same-record accrued date.
+                    if not accrued or denied_recipient != current_recipient:
+                        return False
+                    return tainted == {"recipient"} or (
+                        tainted == {"recipient", "date"} and pair_accrued
+                    )
+
                 if any(
-                    agent == flow_agent and tool == safe_tool and pattern <= current
-                    for agent, tool, pattern in self._denied_patterns
+                    agent == flow_agent
+                    and tool == safe_tool
+                    and pattern <= current
+                    and not recovered(tainted, denied_recipient)
+                    for (
+                        agent,
+                        tool,
+                        pattern,
+                        tainted,
+                        denied_recipient,
+                    ) in self._denied_patterns
                 ):
                     verdict, reason = "deny", "denied_retry"
                     extra_reason = None
@@ -1668,11 +1958,10 @@ class Gate:
             self._cost_used += cost
             if call.tool in self._write_tools:
                 # Only an allowed call's payload ever leaves: feed the
-                # cross-chunk stream buffer (K7). Denied and asked
-                # calls never reach this branch. note_outbound only
-                # extracts a payload for the four built-ins; a declared
-                # write tool has no known payload field, so it feeds
-                # nothing and the call is a no-op there.
+                # cross-chunk stream buffer (K7), built-in and
+                # declared write tools alike (F10). Denied calls
+                # never reach this branch; an asked call feeds the
+                # buffer only if resolve() approves it.
                 self._taint.note_outbound(flow_agent, call.tool, checked)
             if call.tool in self._read_tools:
                 self._remember_read(
@@ -1705,6 +1994,11 @@ class Gate:
                 risk,
                 cost,
                 observation,
+                outbound=(
+                    (flow_agent, call.tool, copy.deepcopy(checked))
+                    if call.tool in self._write_tools
+                    else None
+                ),
             )
         return decision
 
@@ -1763,6 +2057,13 @@ class Gate:
             self._cost_used += cost
             if decision.observation is not None:
                 self._remember_read(decision.call_id, decision.observation)
+            if decision.outbound is not None:
+                # The approved ask's payload leaves now: feed the
+                # cross-chunk buffer, or a first chunk sent through
+                # an approved ask is invisible to the second chunk's
+                # junction check (F10).
+                flow_agent, tool, checked = decision.outbound
+                self._taint.note_outbound(flow_agent, tool, checked)
         return verdict
 
     def close(self) -> None:
@@ -1776,6 +2077,7 @@ class Gate:
         # same process: it only turns later hits into recomputation,
         # never into a wrong result.
         scan_variants.cache_clear()
+        decode_readings.cache_clear()
         has_pattern.cache_clear()
         # The most-recent-agent cache is instance state, not a
         # process-wide cache, but it can still hold a raw agent id, so

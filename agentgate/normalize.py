@@ -7,7 +7,9 @@ import binascii
 import codecs
 import functools
 import re
+import threading
 import unicodedata
+from collections import OrderedDict, namedtuple
 from urllib.parse import unquote
 
 _FORMAT = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff"))
@@ -186,7 +188,12 @@ def _canonical_reading(value: str) -> str:
     token would stay split. Collapsing comes before stripping for the
     same reason: a double space left by a removed comma would otherwise
     survive as a split inside the word."""
-    text = fold_confusables(percent_decode(value))
+    # Percent-decoding can reveal characters normalization would have
+    # removed or folded (a percent-encoded zero-width space or
+    # fullwidth letter), so normalize AFTER decoding, in the same
+    # order normalize_path uses; otherwise the two disagree and the
+    # reconstructed cleartext is never scanned (F12).
+    text = fold_confusables(normalize_text(percent_decode(value)))
     if _looks_char_spaced(text):
         text = _despace(text)
     # The line-join removes a line break or tab outright: one inside a
@@ -212,6 +219,8 @@ def _token_like(run: str) -> bool:
     is mixed-case, or is all-caps and at least 8 chars. An ordinary English
     word is none of those: all-lowercase letters only.
     """
+    if run.islower() and run.isalpha():
+        return False
     if any(ch.isdigit() or ch in "-_" for ch in run):
         return True
     if len(run) >= 8 and run.isupper():
@@ -256,20 +265,48 @@ def _build_scan_variants(value: str) -> tuple[str, ...]:
     normalized = normalize_text(value)
     folded = fold_confusables(normalized)
     decoded = percent_decode(normalized)
+    # F12: percent-decoding can reveal zero-width/fullwidth characters
+    # that normalization-before-decoding never saw, while
+    # normalize_path (decode, then normalize) reconstructs the
+    # cleartext. Scan the re-normalized decoded family too, so
+    # credential detection, risk scoring, and redaction agree with
+    # the path that would be executed.
+    decoded_normalized = normalize_text(decoded)
+    decoded_folded = fold_confusables(decoded_normalized)
+    # Normalizing first can also break a percent escape (a combining
+    # mark composing with the escape's last hex digit), so scan the
+    # decode-first order normalize_path uses as well.
+    raw_decoded = normalize_text(percent_decode(value))
+    raw_folded = fold_confusables(raw_decoded)
     variants = [
         value,
         normalized,
         decoded,
+        decoded_normalized,
         normalized.upper(),
         folded,
         fold_confusables(decoded),
+        decoded_folded,
         decoded.upper(),
+        decoded_normalized.upper(),
         _LINE_BOUNDARY.sub("", normalized),
         _LINE_BOUNDARY.sub("", folded),
+        _LINE_BOUNDARY.sub("", decoded_normalized),
+        _LINE_BOUNDARY.sub("", decoded_folded),
         _strip_punct(normalized),
         _strip_punct(folded),
+        _strip_punct(decoded_normalized),
+        _strip_punct(decoded_folded),
         _collapse_whitespace(normalized),
         _collapse_whitespace(folded),
+        _collapse_whitespace(decoded_normalized),
+        _collapse_whitespace(decoded_folded),
+        raw_decoded,
+        raw_folded,
+        raw_decoded.upper(),
+        _LINE_BOUNDARY.sub("", raw_decoded),
+        _strip_punct(raw_decoded),
+        _collapse_whitespace(raw_decoded),
     ]
     # A token split by a single space is recovered by removing that one
     # space, but only when both sides look like parts of a token (see
@@ -279,8 +316,10 @@ def _build_scan_variants(value: str) -> tuple[str, ...]:
     # all users." read as one long fake key), so the full-strip reading
     # is gone. The targeted joins keep the single-space-split detection
     # while prose stays prose.
-    variants.extend(_single_space_joins(normalized))
-    variants.extend(_single_space_joins(folded))
+    for base in dict.fromkeys(
+        (normalized, folded, decoded_normalized, decoded_folded)
+    ):
+        variants.extend(_single_space_joins(base))
     # The taint-style despace instead drops single spaces and keeps
     # double spaces as one, which recovers the original exactly,
     # including the space in a label such as a PEM header. It is emitted
@@ -288,12 +327,18 @@ def _build_scan_variants(value: str) -> tuple[str, ...]:
     if _looks_char_spaced(normalized):
         variants.append(_despace(normalized))
         variants.append(_despace(folded))
+    if _looks_char_spaced(decoded_normalized):
+        variants.append(_despace(decoded_normalized))
+        variants.append(_despace(decoded_folded))
     # The canonical reading covers two-mutation respellings (an encoding
     # plus a case flip, a homoglyph, or spacing) that no single variant
     # recovers on its own.
     canonical = _canonical_reading(normalized)
     variants.append(canonical)
     variants.append(canonical.upper())
+    raw_canonical = _canonical_reading(value)
+    variants.append(raw_canonical)
+    variants.append(raw_canonical.upper())
     # Decode readings (K1): an encoded credential or secret is the same
     # credential or secret. Each decoded string contributes its raw,
     # normalized, folded, and uppercased forms, mirroring the existing
@@ -327,20 +372,76 @@ def _build_scan_variants(value: str) -> tuple[str, ...]:
 # mixed loop). The cache is safe because the builder is a pure function
 # of the string and callers only iterate or slice the result, never
 # mutate it. Short leaves (at most 1024 chars) use the 512-entry
-# cache, where the repeats are; 512 was measured to perform identically
-# to 2048 on the mixed loop (2.66/2.89/2.63 ms per call vs 2.80/2.81/2.64),
-# and it quarters the worst-case retained memory: a 1024-char leaf can
-# retain about 325 KiB of variants, so 512 entries bound the cache at
-# about 162 MiB in the pathological case (realistic leaves are far
-# smaller, tens of KiB each). Long leaves use a second, tiny cache
-# (4 entries): the repeats within one evaluate still hit, but at most
-# four large variant sets are retained, so the memory stays bounded
-# (an 8 KiB leaf builds on the order of 1 MB of variants). Inputs over
-# 8192 chars cannot occur (the input limit), and are built uncached.
+# cache, where the repeats are; long leaves use a second, tiny cache
+# (4 entries). Both caches are also bounded by total retained
+# characters: the raised decode reading cap (0.3.2) lets one
+# span-dense leaf build thousands of variants, so an entry-count
+# bound alone no longer bounds memory. An entry larger than the
+# whole budget is built uncached. Inputs over 8192 chars cannot
+# occur (the input limit), and are built uncached.
 _SCAN_CACHE_MAX_LEN = 1024
 _SCAN_CACHE_MAX_LONG_LEN = 8192
-_scan_variants_cached = functools.lru_cache(maxsize=512)(_build_scan_variants)
-_scan_variants_cached_long = functools.lru_cache(maxsize=4)(_build_scan_variants)
+_SCAN_CACHE_MAX_CHARS = 16 * 1024 * 1024
+_CacheInfo = namedtuple("CacheInfo", ["hits", "misses", "maxsize", "currsize"])
+
+
+class _VariantCache:
+    """LRU cache bounded by entries and by total retained characters."""
+
+    def __init__(self, maxsize: int, max_chars: int):
+        self._maxsize = maxsize
+        self._max_chars = max_chars
+        self._entries: OrderedDict[str, tuple[tuple[str, ...], int]] = (
+            OrderedDict()
+        )
+        self._chars = 0
+        self._hits = 0
+        self._misses = 0
+        self._lock = threading.Lock()
+
+    def __call__(self, value: str) -> tuple[str, ...]:
+        with self._lock:
+            entry = self._entries.get(value)
+            if entry is not None:
+                self._hits += 1
+                self._entries.move_to_end(value)
+                return entry[0]
+            self._misses += 1
+        variants = _build_scan_variants(value)
+        size = len(value) + sum(len(variant) for variant in variants)
+        if size > self._max_chars:
+            return variants
+        with self._lock:
+            existing = self._entries.get(value)
+            if existing is not None:
+                self._entries.move_to_end(value)
+                return existing[0]
+            self._entries[value] = (variants, size)
+            self._chars += size
+            while (
+                len(self._entries) > self._maxsize
+                or self._chars > self._max_chars
+            ):
+                _, (_, evicted) = self._entries.popitem(last=False)
+                self._chars -= evicted
+        return variants
+
+    def cache_info(self):
+        with self._lock:
+            return _CacheInfo(
+                self._hits, self._misses, self._maxsize, len(self._entries)
+            )
+
+    def cache_clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._chars = 0
+            self._hits = 0
+            self._misses = 0
+
+
+_scan_variants_cached = _VariantCache(512, _SCAN_CACHE_MAX_CHARS)
+_scan_variants_cached_long = _VariantCache(4, _SCAN_CACHE_MAX_CHARS)
 
 
 def scan_variants(value: str) -> tuple[str, ...]:
@@ -499,39 +600,88 @@ def decode_segment(
 
 # Bounds on decode work (review fix): a leaf is at most 8192 chars,
 # but it can hold hundreds of quoted spans, and every span times every
-# decode sequence yields a whole-leaf copy. Without bounds one 8 KiB
+# decode sequence yields a spliced copy. Without bounds one 8 KiB
 # leaf packed with short quoted spans cost 34 seconds and 137 MiB for
 # a single evaluate. The bounds keep the real shapes (one encoded
 # value, or one encoded literal inside a larger leaf) while capping
 # the work: a span shorter than 8 chars cannot hold a credential or a
-# fragment on its own, and the reading cap stops the expansion once
-# enough readings exist. A fused run also contributes its aligned
-# suffixes (see _decode_spans), so the suffixes count against the
-# same span cap.
-# A span longer than 4096 chars is never decoded (fix-round bound):
-# a credential is at most ~2 KiB (a full RSA private key block is
-# ~1.7 KiB, ~2.3 KiB base64-encoded) and an observed sentence in the
-# corpus is at most 70 chars, so a longer span cannot be a single
-# encoded credential or sentence. Decoding one costs a whole-leaf
-# copy per sequence plus the variant expansion of each reading, which
-# made one 8 KiB body cost ~340 ms per call; with the bound the
-# decode phase returns immediately on such leaves and the cost is the
-# raw-leaf scan alone. A credential inside a long leaf is still found
-# through its own short span (a quoted span or a base64/hex run), and
-# a fused run still contributes its aligned suffixes under the cap.
+# fragment on its own.
+# A span longer than 4096 chars is never decoded as a whole
+# (fix-round bound): a credential is at most ~2 KiB (a full RSA
+# private key block is ~1.7 KiB, ~2.3 KiB base64-encoded) and an
+# observed sentence in the corpus is at most 70 chars, so a longer
+# span cannot be a single encoded credential or sentence. Decoding
+# one costs a whole-leaf copy per sequence plus the variant expansion
+# of each reading, which made one 8 KiB body cost ~340 ms per call.
+# A credential inside a long leaf is still found through its own
+# short span (a quoted span or a base64/hex run), and a long run
+# still contributes its longest aligned prefix and suffix under the
+# cap as derivative spans.
+#
+# Span and reading caps must never fail open (0.3.2 security fix):
+# the old caps collected one fused run's sixteen suffix/prefix
+# derivatives against the same 24-span budget as distinct runs, so
+# two benign base64-shaped words (98 bytes with the payload) starved
+# the payload span out entirely, and the 96-reading cap then stopped
+# silently with no signal, for both credential scanning and taint.
+# Primary spans (whole leaf, quoted spans, distinct runs) are now
+# collected first, derivatives round-robin across runs after them,
+# readings are generated sequence-major across primaries before any
+# derivative, and decode_readings_status reports truncation whenever
+# a primary span or a candidate reading went unchecked. Callers fail
+# closed on truncation (gate: decode:truncated; taint: budget
+# exhausted), exactly like the hash budgets. The caps are sized so
+# ordinary benign encoded content stays well inside them: dozens of
+# distinct base64 blobs or quoted strings in one leaf decode in full
+# and allow; only a leaf packed past the caps denies, and it denies
+# rather than passing unchecked.
 _DECODE_MIN_SPAN = 8
 _DECODE_MAX_SPAN = 4096
-# 24 spans: whole leaf, quoted spans, and for one fused run the run
-# itself plus its eight aligned suffixes and eight aligned prefixes
-# (issue #18), interleaved so neither side starves the other.
-_DECODE_MAX_SPANS = 24
-_DECODE_MAX_READINGS = 96
+# Distinct quoted/run primary spans checked per leaf. The whole-leaf
+# spans (one per cleaned base form) are always included on top.
+_DECODE_MAX_PRIMARY_SPANS = 96
+# Reading cap: a base allowance plus a per-primary allowance, capped
+# absolutely, like the taint hash budgets. A primary span yields at
+# most eighteen sequence readings (plus a percent-decoded twin of
+# each, usually a duplicate), and measured benign spans yield about
+# eight, so twelve per primary covers a full primary tier with
+# headroom for derivative readings.
+_DECODE_MAX_READINGS = 384
+_DECODE_READINGS_PER_PRIMARY = 12
+_DECODE_MAX_READINGS_CAP = 1024
 _DECODE_MAX_SUFFIXES = 8
 # Context kept around a decoded span in a long leaf: enough for any
 # observed sentence or credential spanning the splice boundary (a
 # sentence is at most 70 chars, a credential at most 62), without
 # copying the whole leaf into every reading.
 _DECODE_CONTEXT = 256
+
+# Decode sequences in checking order: single strong decoders first,
+# then double encodings, then the respellings. Sequence-major order
+# across primary spans means every primary gets its base64 and hex
+# reading before any span's rot13/reverse readings spend the cap, so
+# filler spans cannot starve a later payload of the reading that
+# matters. This is the same set as DECODE_SEQUENCES.
+_DECODE_SEQUENCE_ORDER: tuple[tuple[str, ...], ...] = (
+    ("base64",),
+    ("hex",),
+    ("rot13",),
+    ("reverse",),
+    ("base64", "base64"),
+    ("hex", "hex"),
+    ("base64", "hex"),
+    ("hex", "base64"),
+    ("rot13", "base64"),
+    ("rot13", "hex"),
+    ("reverse", "base64"),
+    ("reverse", "hex"),
+    ("base64", "rot13"),
+    ("hex", "rot13"),
+    ("base64", "reverse"),
+    ("hex", "reverse"),
+    ("rot13", "reverse"),
+    ("reverse", "rot13"),
+)
 
 
 def _aligned_suffixes(text: str, group: int, minimum: int) -> list[str]:
@@ -543,10 +693,12 @@ def _aligned_suffixes(text: str, group: int, minimum: int) -> list[str]:
     encoded value is the run's tail: a suffix whose length is a
     multiple of the group size. Only the longest few are tried; the
     fused prefix is short in the real shapes (a table name, a word),
-    so eight suffixes cover it.
+    so eight suffixes cover it. A run longer than the span cap
+    contributes its longest aligned suffix under the cap instead.
     """
     suffixes: list[str] = []
-    length = len(text) - (len(text) % group)
+    length = min(len(text), _DECODE_MAX_SPAN)
+    length -= length % group
     if length == len(text):
         # The run itself is already a span; start below it.
         length -= group
@@ -565,10 +717,12 @@ def _aligned_prefixes(text: str, group: int, minimum: int) -> list[str]:
     next sentence) does not decode as a whole run, but its aligned
     prefix decodes to all but the last few bytes, which still
     carries the shingle evidence. Only the longest few are tried,
-    for the same reason as suffixes.
+    for the same reason as suffixes. A run longer than the span cap
+    contributes its longest aligned prefix under the cap instead.
     """
     prefixes: list[str] = []
-    length = len(text) - (len(text) % group)
+    length = min(len(text), _DECODE_MAX_SPAN)
+    length -= length % group
     if length == len(text):
         length -= group
     while length >= minimum and len(prefixes) < _DECODE_MAX_SUFFIXES:
@@ -577,116 +731,348 @@ def _aligned_prefixes(text: str, group: int, minimum: int) -> list[str]:
     return prefixes
 
 
-def _decode_spans(value: str) -> list[tuple[int, int, str]]:
-    """Spans a decode may apply to: the whole leaf, quoted spans, and
-    long base64/hex runs inside prose. Runs are needed for the
-    base64-in-SQL-literal shape; the whole-leaf span is needed for a
-    leaf that is itself one encoded value.
+def _decode_bases(value: str) -> list[str]:
+    """Leaf forms spans are collected from: raw and cleaned.
 
-    The base64 run pattern keeps padding only at the end: a ``=`` in
-    the middle is a separator (``token=<base64>``), not padding, and
-    including it fuses the label into one undecodable run. A run also
-    contributes its aligned suffixes and prefixes, so a value fused
-    with a preceding or following base64-shaped word still decodes
-    from its tail or head.
-
-    A span longer than _DECODE_MAX_SPAN is skipped outright: it cannot
-    be a single encoded credential or sentence, and decoding it costs
-    a whole-leaf copy per sequence. Its aligned suffixes and prefixes
-    can still qualify (a fused run's tail or head is the value).
+    Decoding only the raw leaf failed open on a single zero-width
+    space inside a base64 value (normalizing strips it) and on one
+    percent-encoded character of the encoding (percent-decoding
+    restores it), for credentials and taint alike. The cleaned forms
+    are the same ones scan_variants and the taint leaf variants
+    already check in plain text, so an encoded value gets exactly
+    the respelling tolerance a plain value gets: NFKC and format
+    characters, percent escapes (iterated with normalizing to a
+    bounded fixed point, so a zero-width space can hide inside a
+    percent escape, a percent escape can encode the zero-width
+    space, and the two can nest), confusable folding, line breaks
+    inside an encoding (MIME base64 wraps at 76 columns), and
+    whitespace between encoded chunks. Identical forms collapse, so
+    an ordinary ASCII leaf has exactly one base, as before.
     """
-    spans: list[tuple[int, int, str]] = []
-    seen: set[tuple[int, int]] = set()
-    if len(value) <= _DECODE_MAX_SPAN:
-        spans.append((0, len(value), value))
-        seen.add((0, len(value)))
-
-    def add(start: int, end: int, text: str) -> None:
-        if len(text) > _DECODE_MAX_SPAN:
-            return
-        if len(spans) >= _DECODE_MAX_SPANS:
-            return
-        if (start, end) not in seen:
-            seen.add((start, end))
-            spans.append((start, end, text))
-
-    for match in re.finditer(r"'([^']*)'|\"([^\"]*)\"", value):
-        if match.group(1) is not None:
-            start, end, inner = match.start(1), match.end(1), match.group(1)
-        else:
-            start, end, inner = match.start(2), match.end(2), match.group(2)
-        if len(inner) >= _DECODE_MIN_SPAN:
-            add(start, end, inner)
-    for pattern, group, minimum in (
-        (r"[A-Za-z0-9+/]{12,}={0,2}", 4, 12),
-        (r"[0-9a-fA-F]{16,}", 2, 8),
+    normalized = normalize_text(value)
+    cleaned = normalized
+    for _ in range(3):
+        nxt = normalize_text(percent_decode(cleaned))
+        if nxt == cleaned:
+            break
+        cleaned = nxt
+    # Format characters beyond the zero-width set normalize_text
+    # strips (soft hyphen, bidi marks) break an encoding the same
+    # way, so one base drops every Unicode Cf character.
+    cf_stripped = "".join(
+        char for char in cleaned if unicodedata.category(char) != "Cf"
+    )
+    bases = [
+        value,
+        normalized,
+        percent_decode(normalized),
+        cleaned,
+        normalize_text(percent_decode(value)),
+        fold_confusables(normalized),
+        fold_confusables(cleaned),
+        cf_stripped,
+        _LINE_BOUNDARY.sub("", cf_stripped),
+    ]
+    # Whitespace between encoded chunks (space-separated base64 or
+    # hex, char-spaced encodings): one base with the whitespace
+    # removed, but only when the leaf actually looks like encoded
+    # chunks. Stripping whitespace from ordinary prose would fuse a
+    # sentence into a fake token, so prose tokens (plain lowercase
+    # words) do not qualify; encoded chunks are token-like or
+    # single characters.
+    tokens = cf_stripped.split()
+    if len(tokens) >= 2 and all(
+        re.fullmatch(r"[A-Za-z0-9+/=]+", token) for token in tokens
     ):
-        for match in re.finditer(pattern, value):
-            add(match.start(), match.end(), match.group(0))
-            start = match.start()
-            suffixes = _aligned_suffixes(match.group(0), group, minimum)
-            prefixes = _aligned_prefixes(match.group(0), group, minimum)
-            for index in range(max(len(suffixes), len(prefixes))):
-                if index < len(suffixes):
-                    suffix = suffixes[index]
-                    add(
-                        start + len(match.group(0)) - len(suffix),
-                        match.end(),
-                        suffix,
+        encoded_like = sum(
+            1 for token in tokens if len(token) == 1 or _token_like(token)
+        )
+        if encoded_like * 2 >= len(tokens):
+            bases.append("".join(tokens))
+    return list(dict.fromkeys(bases))
+
+
+# One span: (base, start, end, text, group). ``group`` identifies the
+# primary run a derivative came from (its index in the primary list),
+# or -1 for a primary with no derivatives.
+_DecodeSpan = tuple[str, int, int, str, int]
+
+
+def _decode_span_tiers(
+    value: str,
+) -> tuple[list[_DecodeSpan], list[_DecodeSpan], bool]:
+    """Primary spans, derivative spans, and whether primaries truncated.
+
+    Primaries are the whole leaf (per base form), quoted spans, and
+    distinct base64/hex runs, in position order. The base64 run
+    pattern keeps padding only at the end: a ``=`` in the middle is a
+    separator (``token=<base64>``), not padding, and including it
+    fuses the label into one undecodable run. Derivatives are a
+    run's aligned suffixes and prefixes, round-robin across runs so
+    one fused run cannot starve another run's tail or head.
+
+    The same span text at the same occurrence in two base forms is
+    one span, not two: cleaning a leaf must not multiply the span
+    budget. A span longer than _DECODE_MAX_SPAN is not a primary; a
+    long run still contributes capped aligned prefix/suffix
+    derivatives, and a long quoted span still contributes the runs
+    inside it.
+    """
+    primaries: list[_DecodeSpan] = []
+    # Derivative specs per primary run: (primary index, base, start,
+    # end, run text, [(group, minimum), ...]).
+    run_specs: list[tuple[int, str, int, int, str, list[tuple[int, int]]]] = []
+    seen_occurrence: set[tuple[str, int]] = set()
+    primary_count = 0
+    truncated = False
+
+    for base in _decode_bases(value):
+        if len(base) <= _DECODE_MAX_SPAN:
+            primaries.append((base, 0, len(base), base, -1))
+        # Candidates in this base: (start, end, text, specs or None).
+        candidates: dict[
+            tuple[int, int], tuple[str, list[tuple[int, int]] | None]
+        ] = {}
+        for match in re.finditer(r"'([^']*)'|\"([^\"]*)\"", base):
+            if match.group(1) is not None:
+                start, end, inner = match.start(1), match.end(1), match.group(1)
+            else:
+                start, end, inner = match.start(2), match.end(2), match.group(2)
+            if _DECODE_MIN_SPAN <= len(inner) <= _DECODE_MAX_SPAN:
+                candidates.setdefault((start, end), (inner, None))
+        for pattern, group, minimum in (
+            (r"[A-Za-z0-9+/]{12,}={0,2}", 4, 12),
+            (r"[0-9a-fA-F]{16,}", 2, 8),
+        ):
+            for match in re.finditer(pattern, base):
+                key = (match.start(), match.end())
+                text = match.group(0)
+                if not _token_like(text):
+                    # A long plain lowercase word (or a lowercase
+                    # path) is prose, not an encoded run: counting
+                    # it as a primary would let an ordinary long
+                    # report exhaust the span cap and deny. An
+                    # encoded value that is itself one plain
+                    # lowercase token is still caught as a whole
+                    # leaf or quoted span; only an unquoted one
+                    # inside prose is the residual.
+                    continue
+                if key in candidates:
+                    existing_text, specs = candidates[key]
+                    if specs is None:
+                        specs = []
+                        candidates[key] = (existing_text, specs)
+                    if (group, minimum) not in specs:
+                        specs.append((group, minimum))
+                else:
+                    candidates[key] = (text, [(group, minimum)])
+        occurrence: dict[str, int] = {}
+        for (start, end), (text, specs) in sorted(candidates.items()):
+            index = occurrence.get(text, 0)
+            occurrence[text] = index + 1
+            if (text, index) in seen_occurrence:
+                continue
+            seen_occurrence.add((text, index))
+            if len(text) > _DECODE_MAX_SPAN:
+                # Not a primary, and not truncation: a long encoded
+                # blob is a documented bound, not unchecked filler.
+                # Its capped aligned ends still decode as derivatives.
+                if specs:
+                    run_specs.append(
+                        (-1, base, start, end, text, specs)
                     )
-                if index < len(prefixes):
-                    prefix = prefixes[index]
-                    add(start, start + len(prefix), prefix)
-    return spans
+                continue
+            if primary_count >= _DECODE_MAX_PRIMARY_SPANS:
+                # Past the cap the leaf fails closed whatever the
+                # remaining spans hold, so stop collecting them:
+                # a span-dense leaf stays bounded work.
+                truncated = True
+                break
+            primary_count += 1
+            primaries.append((base, start, end, text, len(primaries)))
+            if specs:
+                run_specs.append(
+                    (len(primaries) - 1, base, start, end, text, specs)
+                )
+
+    # Derivatives, round-robin by depth across runs: every run's
+    # longest suffix and prefix before any run's second pair.
+    per_run: list[list[_DecodeSpan]] = []
+    primary_spans = {(base, start, end) for base, start, end, _, _ in primaries}
+    for group_id, base, start, end, text, specs in run_specs:
+        derivatives: list[_DecodeSpan] = []
+        seen_local: set[tuple[int, int]] = set()
+        for spec_group, minimum in specs:
+            suffixes = _aligned_suffixes(text, spec_group, minimum)
+            prefixes = _aligned_prefixes(text, spec_group, minimum)
+            for depth in range(max(len(suffixes), len(prefixes))):
+                pair: list[_DecodeSpan] = []
+                if depth < len(suffixes):
+                    suffix = suffixes[depth]
+                    pair.append(
+                        (base, end - len(suffix), end, suffix, group_id)
+                    )
+                if depth < len(prefixes):
+                    prefix = prefixes[depth]
+                    pair.append(
+                        (base, start, start + len(prefix), prefix, group_id)
+                    )
+                for span in pair:
+                    key = (span[1], span[2])
+                    if key in seen_local:
+                        continue
+                    if (span[0], span[1], span[2]) in primary_spans:
+                        continue
+                    seen_local.add(key)
+                    # Keep suffix/prefix pairs at the same depth
+                    # together across specs by appending in depth
+                    # order per spec; specs are at most two (base64
+                    # and hex readings of one run).
+                    derivatives.append(span)
+        per_run.append(derivatives)
+    derivatives_all: list[_DecodeSpan] = []
+    depth = 0
+    while True:
+        added = False
+        for derivatives in per_run:
+            # Two spans per depth (suffix, prefix) in the common
+            # single-spec case.
+            for span in derivatives[depth * 2 : depth * 2 + 2]:
+                derivatives_all.append(span)
+                added = True
+        if not added:
+            break
+        depth += 1
+    return primaries, derivatives_all, truncated
+
+
+def _decode_readings_status(
+    value: str,
+) -> tuple[tuple[str, ...], bool]:
+    """Decoded readings of a leaf and whether checking truncated.
+
+    Every decode sequence is applied to every primary span
+    (sequence-major), then to derivative spans for the sequences
+    under which their primary run produced no reading: a derivative
+    reading under a sequence the primary already decoded is a
+    substring of the primary reading, while a sequence the primary
+    failed (a fused prefix breaking the alignment, a double encoding
+    whose outer layer only the tail survives) is exactly where the
+    tail or head carries the value. Each decoded result is also
+    tried percent-decoded (an encoding over a percent-encoded
+    payload reveals the escapes only after the decode), and spliced
+    back into its base form with _DECODE_CONTEXT chars of context on
+    each side: the full-leaf copy per reading is what made the
+    decode phase 6.3x slower on 8 KiB bodies, and splicing the whole
+    filler into every reading is what diluted the decode-phase hash
+    budget until an encoded prose payload after four filler
+    sentences allowed (issue #18). The decoded value plus its local
+    context is all the fragment and shingle checks can use (an
+    observed sentence is at most 70 chars).
+
+    Truncation is reported, never silent: it is True when a primary
+    span past the cap went unchecked, or when the reading cap was
+    reached with a further distinct candidate reading still
+    unchecked. Callers fail closed on it. A leaf longer than
+    _DECODE_MAX_SPAN is still decoded through its spans, so an
+    encoded credential in a long leaf is caught (Codex fix-round
+    review, finding 3).
+    """
+    primaries, derivatives, truncated = _decode_span_tiers(value)
+    cap = min(
+        _DECODE_MAX_READINGS_CAP,
+        max(
+            _DECODE_MAX_READINGS,
+            _DECODE_READINGS_PER_PRIMARY * len(primaries),
+        ),
+    )
+    readings: list[str] = []
+    seen = {value}
+    primary_succeeded: dict[int, set[tuple[str, ...]]] = {}
+
+    def candidates(spans, only_failed_for=None):
+        for sequence in _DECODE_SEQUENCE_ORDER:
+            for base, start, end, span, group_id in spans:
+                if only_failed_for is not None and sequence in (
+                    only_failed_for.get(group_id, ())
+                ):
+                    continue
+                decoded = decode_span(span, sequence)
+                if decoded is None or decoded == span:
+                    continue
+                if only_failed_for is None and group_id >= 0:
+                    primary_succeeded.setdefault(group_id, set()).add(
+                        sequence
+                    )
+                for candidate in (decoded, percent_decode(decoded)):
+                    yield (
+                        base[max(0, start - _DECODE_CONTEXT) : start]
+                        + candidate
+                        + base[end : end + _DECODE_CONTEXT]
+                    )
+
+    for spliced in candidates(primaries):
+        if spliced in seen:
+            continue
+        if len(readings) >= cap:
+            truncated = True
+            return tuple(readings), truncated
+        seen.add(spliced)
+        readings.append(spliced)
+    for spliced in candidates(derivatives, primary_succeeded):
+        if spliced in seen:
+            continue
+        if len(readings) >= cap:
+            truncated = True
+            return tuple(readings), truncated
+        seen.add(spliced)
+        readings.append(spliced)
+    return tuple(readings), truncated
+
+
+# Memoised like scan_variants: one evaluate decodes the same leaf for
+# variant building, the truncation check, and the taint decode phase.
+# The caches are small (the working set is one call's leaves) and are
+# cleared when a gate closes, so decoded secrets do not outlive it.
+_decode_status_cached = functools.lru_cache(maxsize=64)(
+    _decode_readings_status
+)
+_decode_status_cached_long = functools.lru_cache(maxsize=4)(
+    _decode_readings_status
+)
+
+
+def decode_readings_status(value: str) -> tuple[tuple[str, ...], bool]:
+    """Decoded readings plus the truncation signal; see
+    _decode_readings_status."""
+    if len(value) <= _SCAN_CACHE_MAX_LEN:
+        return _decode_status_cached(value)
+    if len(value) <= _SCAN_CACHE_MAX_LONG_LEN:
+        return _decode_status_cached_long(value)
+    return _decode_readings_status(value)
 
 
 def decode_readings(value: str) -> tuple[str, ...]:
-    """Decoded readings of a leaf: every decode sequence applied to
-    every span, spliced back into the leaf. Each decoded result is
-    also tried percent-decoded (an encoding over a percent-encoded
-    payload reveals the escapes only after the decode). Results
-    identical to the input are dropped. The reading cap bounds the
-    work: once it is reached the remaining spans are not decoded,
-    so decoding stays best-effort on span-dense leaves while the raw
-    leaf check still runs in full.
+    """Decoded readings of a leaf; see _decode_readings_status.
 
-    A leaf longer than _DECODE_MAX_SPAN is still decoded, but only
-    through its spans: the whole-leaf span is skipped (a leaf that long
-    is a document or a log line, not a single encoded value), while a
-    quoted span or a base64/hex run inside it still decodes, so an
-    encoded credential in a long leaf is caught (Codex fix-round
-    review, finding 3: skipping the whole leaf flipped a base64 AWS key
-    in a 4,144-char leaf from deny to allow). A reading carries only
-    _DECODE_CONTEXT chars of context on each side of the span instead
-    of the whole leaf, at any leaf length: the full-leaf copy per
-    reading is what made the decode phase 6.3x slower on 8 KiB bodies,
-    and splicing the whole filler into every reading is what diluted
-    the decode-phase hash budget until an encoded prose payload after
-    four filler sentences allowed (issue #18). The decoded value plus
-    its local context is all the fragment and shingle checks can use
-    (an observed sentence is at most 70 chars). All measured decode
-    shapes (sentences at most 70 chars, credentials at most 62, a
-    base64 PEM at most ~2.3 KiB) are well under the cap.
+    Callers that must not pass unchecked encoded content as clean
+    use decode_readings_status and fail closed on truncation.
     """
-    readings: list[str] = []
-    seen = {value}
-    for start, end, span in _decode_spans(value):
-        for sequence in DECODE_SEQUENCES:
-            decoded = decode_span(span, sequence)
-            if decoded is None or decoded == span:
-                continue
-            for candidate in (decoded, percent_decode(decoded)):
-                spliced = (
-                    value[max(0, start - _DECODE_CONTEXT) : start]
-                    + candidate
-                    + value[end : end + _DECODE_CONTEXT]
-                )
-                if spliced not in seen:
-                    seen.add(spliced)
-                    readings.append(spliced)
-                    if len(readings) >= _DECODE_MAX_READINGS:
-                        return tuple(readings)
-    return tuple(readings)
+    return decode_readings_status(value)[0]
+
+
+def decode_truncated(value: str) -> bool:
+    """True when decode checking of this leaf hit a cap with encoded
+    candidate spans or readings still unchecked."""
+    return decode_readings_status(value)[1]
+
+
+def _decode_cache_clear() -> None:
+    _decode_status_cached.cache_clear()
+    _decode_status_cached_long.cache_clear()
+
+
+decode_readings.cache_clear = _decode_cache_clear
 
 
 def is_opaque(value: str) -> bool:

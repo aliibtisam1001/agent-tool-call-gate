@@ -1,14 +1,49 @@
-"""Small SQL lexer and conservative SELECT-only classifier."""
+"""Small SQL lexer and conservative SELECT-only classifier.
+
+The lexer is deliberately dialect-agnostic and fail-closed: a
+construct whose meaning differs between SQLite, PostgreSQL and
+MySQL/MariaDB (backslash-escaped quotes, ``#`` comments, nested block
+comments, dollar quoting, executable comments, ``--`` without a
+following space) produces an ``invalid`` token instead of adopting
+one dialect's reading, because the gate does not know which engine
+will execute the checked SQL.
+
+Classification and table extraction each run on both the raw SQL --
+the string that will actually execute -- and its NFKC-normalized
+reading. Checking only the normalized form is a differential:
+fullwidth characters such as ``－－`` normalize to ``--``, so the
+normalized reading sees a comment where SQLite sees a plain alias
+and executes the rest of the query. Checking only the raw form
+would miss the mirror image if a downstream layer normalizes before
+executing. A query is allowed only when both readings allow it, and
+the table set is the union of both readings (indeterminate if
+either is).
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+
+from .normalize import normalize_text
 
 
 @dataclass(frozen=True)
 class Token:
     kind: str
     value: str
+
+
+def _dollar_quote_start(sql: str, i: int) -> bool:
+    """True if sql[i:] opens a PostgreSQL dollar-quoted string ($$/$tag$)."""
+    j = i + 1
+    if j < len(sql) and sql[j] == "$":
+        return True
+    if j >= len(sql) or not (sql[j].isalpha() or sql[j] == "_"):
+        return False
+    j += 1
+    while j < len(sql) and (sql[j].isalnum() or sql[j] == "_"):
+        j += 1
+    return j < len(sql) and sql[j] == "$"
 
 
 def tokenize(sql: str) -> list[Token]:
@@ -19,17 +54,55 @@ def tokenize(sql: str) -> list[Token]:
         if ch.isspace():
             i += 1
         elif sql.startswith("--", i):
-            end = sql.find("\n", i + 2)
-            i = len(sql) if end < 0 else end + 1
+            # MySQL only treats -- as a comment when whitespace or a
+            # control character follows; "--x" is two minus signs
+            # there and a comment elsewhere, so fail closed.
+            if i + 2 < len(sql) and not (
+                sql[i + 2].isspace() or ord(sql[i + 2]) < 0x20
+            ):
+                tokens.append(Token("invalid", sql[i:]))
+                break
+            ends = [
+                pos
+                for pos in (sql.find("\n", i + 2), sql.find("\r", i + 2))
+                if pos >= 0
+            ]
+            i = len(sql) if not ends else min(ends) + 1
         elif sql.startswith("/*", i):
             end = sql.find("*/", i + 2)
-            i = len(sql) if end < 0 else end + 2
+            body = sql[i + 2 :] if end < 0 else sql[i + 2 : end]
+            if (
+                end < 0  # Unterminated: swallows the tail in some engines.
+                or "/*" in body  # Nested comments nest only in PostgreSQL.
+                # MySQL /*! ... */ and MariaDB /*M! ... */ executable comments.
+                or body.startswith(("!", "M!"))
+            ):
+                tokens.append(Token("invalid", sql[i:]))
+                break
+            i = end + 2
         elif ch in "'\"`[":
             end_quote = "]" if ch == "[" else ch
             j = i + 1
             content = []
             while j < len(sql):
+                if sql[j] == "\x00":
+                    # NUL truncates the statement in C-based engines
+                    # and is rejected or literal in others.
+                    tokens.append(Token("invalid", sql[i:]))
+                    return tokens
                 if sql[j] == end_quote:
+                    backslashes = 0
+                    k = j - 1
+                    while k > i and sql[k] == "\\":
+                        backslashes += 1
+                        k -= 1
+                    if backslashes % 2 == 1:
+                        # \' (or \" etc.) is an escaped quote in MySQL
+                        # and PostgreSQL E'...' strings, but closes
+                        # the literal in standard SQL/SQLite. An even
+                        # run (\\) ends at the quote in both readings.
+                        tokens.append(Token("invalid", sql[i:]))
+                        return tokens
                     if j + 1 < len(sql) and sql[j + 1] == end_quote:
                         content.append(end_quote)
                         j += 2
@@ -45,6 +118,15 @@ def tokenize(sql: str) -> list[Token]:
                 Token("literal" if ch == "'" else "identifier", "".join(content))
             )
             i = j
+        elif ch == "#" or ch == "\\" or ch == "\x00":
+            # # starts a MySQL line comment but is an operator or a
+            # temp-table prefix elsewhere; a bare backslash is an
+            # escape/operator in some engines and invalid in others.
+            tokens.append(Token("invalid", sql[i:]))
+            break
+        elif ch == "$" and _dollar_quote_start(sql, i):
+            tokens.append(Token("invalid", sql[i:]))
+            break
         elif ch.isalnum() or ch in "_$":
             j = i + 1
             while j < len(sql) and (sql[j].isalnum() or sql[j] in "_$"):
@@ -113,8 +195,10 @@ def _select_start(tokens: list[Token]) -> bool:
     return False
 
 
-def classify_sql(sql: str) -> str | None:
+def _classify_one(sql: str) -> str | None:
     tokens = tokenize(sql)
+    if any(token.kind == "invalid" for token in tokens):
+        return "sql:not_select"
     if not _select_start(tokens):
         return "sql:not_select"
     semicolons = [
@@ -151,8 +235,51 @@ def classify_sql(sql: str) -> str | None:
     return None
 
 
-def read_tables(sql: str) -> set[str] | None:
-    """Return source names, or None when conservative extraction is uncertain."""
+def classify_sql(sql: str) -> str | None:
+    """Deny reason, or None to allow. Both the raw and the
+    NFKC-normalized reading must allow (see module docstring)."""
+    reason = _classify_one(sql)
+    if reason is not None:
+        return reason
+    normalized = normalize_text(sql)
+    if normalized != sql:
+        return _classify_one(normalized)
+    return None
+
+
+# Words that can never be a bare table name where a table is expected;
+# seeing one there means extraction is uncertain, so fail closed
+# instead of recording the keyword as a table and missing the source.
+_CLAUSE_WORDS = {
+    "WHERE",
+    "GROUP",
+    "ORDER",
+    "LIMIT",
+    "HAVING",
+    "UNION",
+    "EXCEPT",
+    "INTERSECT",
+    "RETURNING",
+    "ON",
+    "USING",
+    "WINDOW",
+    "FETCH",
+    "OFFSET",
+    "FOR",
+    "INTO",
+    "VALUES",
+    "SET",
+    "SELECT",
+    "WITH",
+    "AS",
+}
+
+# Modifiers that precede the actual table name after FROM/JOIN:
+# PostgreSQL ONLY/LATERAL and Oracle TABLE(collection).
+_TABLE_MODIFIERS = {"ONLY", "LATERAL", "TABLE"}
+
+
+def _read_tables_one(sql: str) -> set[str] | None:
     tokens = tokenize(sql)
     if any(token.kind == "invalid" for token in tokens):
         return None
@@ -170,11 +297,17 @@ def read_tables(sql: str) -> set[str] | None:
                 return None
             depth += 1
         elif token.kind == "punct" and token.value == ")":
+            if want_table:
+                return None
             from_depths.discard(depth)
             depth -= 1
             if depth < 0:
                 return None
         elif token.kind == "word" and token.value.upper() in {"FROM", "JOIN"}:
+            if want_table:
+                # FROM JOIN t / FROM ONLY JOIN t: no table where one
+                # was required (or a table literally named "only").
+                return None
             want_table = True
             from_depths.add(depth)
         elif token.kind == "word" and token.value.upper() in {
@@ -188,19 +321,44 @@ def read_tables(sql: str) -> set[str] | None:
             "INTERSECT",
             "RETURNING",
         }:
+            if want_table:
+                return None
             from_depths.discard(depth)
         elif token.kind == "punct" and token.value == "," and depth in from_depths:
+            if want_table:
+                return None
             want_table = True
         elif want_table:
+            if token.kind == "word" and token.value.upper() in _TABLE_MODIFIERS:
+                # FROM ONLY secrets / JOIN LATERAL t: the table name
+                # is the next token. If no table follows (a table
+                # actually named "only"), the clause-word / end
+                # checks below fail closed.
+                i += 1
+                continue
             if token.kind not in {"word", "identifier"}:
                 return None
+            if token.kind == "word" and token.value.upper() in _CLAUSE_WORDS:
+                return None
             name = token.value
-            if (
-                i + 2 < len(tokens)
+            # Consume every dotted qualifier (schema.table,
+            # catalog.schema.table, server.db.schema.table); the
+            # table itself is the last component.
+            while (
+                i + 1 < len(tokens)
                 and tokens[i + 1].kind == "punct"
                 and tokens[i + 1].value == "."
-                and tokens[i + 2].kind in {"word", "identifier"}
             ):
+                if i + 2 >= len(tokens) or tokens[i + 2].kind not in {
+                    "word",
+                    "identifier",
+                }:
+                    return None
+                if (
+                    tokens[i + 2].kind == "word"
+                    and tokens[i + 2].value.upper() in _CLAUSE_WORDS
+                ):
+                    return None
                 name = tokens[i + 2].value
                 i += 2
             tables.add(name.casefold())
@@ -208,4 +366,20 @@ def read_tables(sql: str) -> set[str] | None:
         i += 1
     if want_table or depth != 0:
         return None
+    return tables
+
+
+def read_tables(sql: str) -> set[str] | None:
+    """Return source names, or None when conservative extraction is
+    uncertain. Union of the raw and NFKC-normalized readings; None
+    if either reading is indeterminate (see module docstring)."""
+    tables = _read_tables_one(sql)
+    if tables is None:
+        return None
+    normalized = normalize_text(sql)
+    if normalized != sql:
+        other = _read_tables_one(normalized)
+        if other is None:
+            return None
+        tables |= other
     return tables

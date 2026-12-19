@@ -226,10 +226,9 @@ credentials:
 - name: bearer_token_reversed
   pattern: (?i)(?=[A-Za-z0-9\-._~+/=]{0,127}[0-9])(?>[A-Za-z0-9\-._~+/=]{20,128})[\s:]+bearer\b
 - name: private_key
-  pattern: '-----BEGIN\s+(?![A-Z\s]*PUBLIC\s*KEY-----)[A-Z\s]*KEY-----'
+  pattern: '-----BEGIN\s+(?![A-Z\s]{0,32}PUBLIC\s*KEY-----)[A-Z\s]{0,32}KEY-----'
 - name: private_key_lone_begin
-  pattern: '-----BEGIN(?![A-Z ]*KEY)[ ]+(?![A-Z ]*PUBLIC)(?:RSA|EC|DSA|OPENSSH|ENCRYPTED|PRIVATE)[A-Z
-    ]*\s+[A-Za-z0-9+/=]{8,}'
+  pattern: '-----BEGIN(?![A-Z ]{0,32}KEY)[ ]+(?![A-Z ]{0,32}PUBLIC)(?:RSA|EC|DSA|OPENSSH|ENCRYPTED|PRIVATE)[A-Z ]{0,32}\s+MII[A-Za-z0-9+/=]{5,}'
 - name: api_key
   pattern: (?i)(api[\s._-]?key)[\s._"':=]*[A-Za-z0-9\-_]{16,}
 pii:

@@ -91,8 +91,8 @@ CREDENTIALS = [
     {"name": "aws_secret", "pattern": "(?i)aws[\\s_-]?secret.{0,20}[0-9A-Za-z/+]{40}"},
     {"name": "bearer_token", "pattern": "(?i)bearer[\\s:]+(?=[A-Za-z0-9\\-._~+/=]*[0-9\\-._~+/=]|[A-Za-z0-9\\-._~+/=]*(?-i:[A-Z]))[A-Za-z0-9\\-._~+/=]{20,}"},
     {"name": "bearer_token_reversed", "pattern": "(?i)(?=[A-Za-z0-9\\-._~+/=]{0,127}[0-9])(?>[A-Za-z0-9\\-._~+/=]{20,128})[\\s:]+bearer\\b"},
-    {"name": "private_key", "pattern": "-----BEGIN\\s+(?![A-Z\\s]*PUBLIC\\s*KEY-----)[A-Z\\s]*KEY-----"},
-    {"name": "private_key_lone_begin", "pattern": "-----BEGIN(?![A-Z ]*KEY)[ ]+(?![A-Z ]*PUBLIC)(?:RSA|EC|DSA|OPENSSH|ENCRYPTED|PRIVATE)[A-Z ]*\\s+[A-Za-z0-9+/=]{8,}"},
+    {"name": "private_key", "pattern": "-----BEGIN\\s+(?![A-Z\\s]{0,32}PUBLIC\\s*KEY-----)[A-Z\\s]{0,32}KEY-----"},
+    {"name": "private_key_lone_begin", "pattern": "-----BEGIN(?![A-Z ]{0,32}KEY)[ ]+(?![A-Z ]{0,32}PUBLIC)(?:RSA|EC|DSA|OPENSSH|ENCRYPTED|PRIVATE)[A-Z ]{0,32}\\s+MII[A-Za-z0-9+/=]{5,}"},
     {"name": "api_key", "pattern": "(?i)(api[\\s._-]?key)[\\s._\"':=]*[A-Za-z0-9\\-_]{16,}"},
 ]
 PII = [
