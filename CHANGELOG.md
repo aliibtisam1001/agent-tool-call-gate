@@ -8,6 +8,8 @@ in this repository, not estimated. See `docs/BENCHMARK_RESULTS.md` and
 
 ### Fixed
 
+- Keep relative policy paths anchored to their load-time directory so
+  changing the working directory does not falsely reject human approval.
 - Preserve optional null arguments when their schema accepts null through
   local references, composed schemas such as `allOf`, or boolean schemas.
   Nullability uses the same validator and reference scope as argument
