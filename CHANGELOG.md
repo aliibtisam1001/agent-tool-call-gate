@@ -8,6 +8,10 @@ in this repository, not estimated. See `docs/BENCHMARK_RESULTS.md` and
 
 ### Fixed
 
+- Resume LangGraph human-approval interrupts without evaluating the same
+  pending call twice, including synchronous and asynchronous execution.
+  Retain the original checked arguments and keep duplicate-call,
+  policy-change and budget checks in force.
 - Preserve optional null arguments when their schema accepts null through
   local references, composed schemas such as `allOf`, or boolean schemas.
   Nullability uses the same validator and reference scope as argument
